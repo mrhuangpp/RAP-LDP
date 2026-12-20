@@ -201,6 +201,7 @@ def compute_embedding_norm_stats(embeddings: torch.Tensor) -> dict:
 def compute_attention_sensitivity(
     attention_outputs: Tuple[torch.Tensor],
     layer_weights: torch.Tensor,
+    query_index: int = 0,
 ) -> torch.Tensor:
     """
     Compute Attention-based sensitivity mask.
@@ -233,7 +234,8 @@ def compute_attention_sensitivity(
     for i, layer_attn in enumerate(attention_outputs):
         if i >= len(layer_weights): break
         # layer_attn: [B, H, N, N] -> Take [:, :, 0, :] -> [B, H, N] (CLS token attention to all tokens)
-        cls_attention = layer_attn[:, :, 0, :].mean(dim=1)  # Average over Head dimension -> [B, N]
+        # query_index = -1 selects the last token for decoder-only models with left padding
+        cls_attention = layer_attn[:, :, query_index, :].float().mean(dim=1)  # Average over Head dimension -> [B, N]
         fused_attention += layer_weights[i] * cls_attention
 
     # 2. Normalization (Min-Max Normalize per sample)
@@ -637,3 +639,212 @@ def compute_reward(
 
     # Fallback: Use default log ratio and consider pacing penalty
     return _log_ratio() - pace_penalty
+
+
+# ---------------------------------------------------------------------------- #
+# 5. Sensitivity-invariant perturbation mechanism
+# ---------------------------------------------------------------------------- #
+
+def parse_action(
+    action_vector: torch.Tensor,
+    num_layers: int,
+    num_blocks: int,
+    sigma_ref: float,
+    adaptive_sigma: bool = False,
+    ablation_mode: str = "none",
+) -> Tuple[torch.Tensor, torch.Tensor, float, float]:
+    """
+    Map a_t to (layer weights w_t, block budget shares p_t, noise multiplier sigma_t, beta_t).
+
+    Clipping thresholds are C_k = C * sqrt(p_k) with sum_k p_k = 1, so sum_k C_k^2 = C^2 and the
+    released tensor always has total sensitivity C, whatever the controller does.
+    """
+    a_layer = action_vector[:num_layers]
+    a_block = action_vector[num_layers:num_layers + num_blocks]
+    a_beta = action_vector[num_layers + num_blocks]
+
+    if ablation_mode == "no_alf":
+        layer_weights = torch.zeros(num_layers, device=action_vector.device)
+        layer_weights[-1] = 1.0
+    else:
+        layer_weights = F.softmax(a_layer, dim=-1)
+
+    if ablation_mode == "no_sana":
+        block_shares = torch.full((num_blocks,), 1.0 / num_blocks, device=action_vector.device)
+        beta = 0.0
+    else:
+        block_shares = F.softmax(a_block, dim=-1)
+        beta = float((torch.sigmoid(a_beta) * 1.5).item())
+
+    sigma = sigma_ref
+    if adaptive_sigma:
+        # Adaptive noise exploration range: [0.8, 1.3] x reference noise
+        a_noise = action_vector[num_layers + num_blocks + 1]
+        sigma = float(sigma_ref * (1.05 + 0.25 * torch.tanh(a_noise)).item())
+
+    return layer_weights.detach().clone(), block_shares.detach().clone(), sigma, beta
+
+
+def apply_rap_ldp(
+    layer_outputs: List[torch.Tensor],
+    layer_weights: torch.Tensor,
+    block_shares: torch.Tensor,
+    total_norm_c: float,
+    noise_multiplier: float,
+    attention_outputs: Tuple[torch.Tensor] = None,
+    attn_influence: float = 0.0,
+    standard_normal_like=None,
+) -> torch.Tensor:
+    """
+    1. Fuse layers: H = sum_l w_l h_l.
+    2. Semantic pre-scaling: row i is divided by (1 + beta * S_i). S depends on the input, but it
+       acts before clipping, so it is part of the pre-noise function and does not change sensitivity.
+    3. Clip block k (all tokens x its d/K dims, Frobenius norm) to C_k = C sqrt(p_k).
+    4. Add i.i.d. N(0, sigma^2 C^2) to every entry.
+    """
+    fused = torch.zeros_like(layer_outputs[0])
+    for w, h in zip(layer_weights, layer_outputs):
+        fused = fused + w * h
+
+    if attention_outputs is not None and attn_influence > 0.01:
+        # attention_outputs[i] belongs to encoder layer i+1 (layer_outputs[0] is the embedding layer)
+        attn_w = layer_weights[1:1 + len(attention_outputs)]
+        attn_w = attn_w / attn_w.sum().clamp_min(1e-8)
+        mask = compute_attention_sensitivity(attention_outputs, attn_w)  # [B, N, 1], 1 = unimportant
+        fused = fused / (1.0 + attn_influence * mask)
+
+    batch_size, seq_len, hidden_dim = fused.shape
+    num_blocks = block_shares.numel()
+    assert hidden_dim % num_blocks == 0, "hidden size must be divisible by the number of blocks"
+    blocks = fused.reshape(batch_size, seq_len, num_blocks, hidden_dim // num_blocks)
+
+    block_c = total_norm_c * torch.sqrt(block_shares).to(fused.dtype)          # [K]
+    block_norms = blocks.pow(2).sum(dim=(1, 3)).sqrt()                          # [B, K]
+    clip = (block_c.unsqueeze(0) / (block_norms + 1e-6)).clamp(max=1.0)        # [B, K]
+    clipped = blocks * clip[:, None, :, None]
+
+    if standard_normal_like is None:
+        noise = torch.randn_like(clipped) * (noise_multiplier * total_norm_c)
+        released = clipped + noise
+    else:
+        # Keep the admitted scale in float64; conversion to model dtype is after noise.
+        released = (clipped + standard_normal_like(clipped) * (noise_multiplier * total_norm_c)).to(clipped.dtype)
+    return released.reshape(batch_size, seq_len, hidden_dim)
+
+
+class SquashedGaussianActor(nn.Module):
+    """Tanh-squashed Gaussian policy with the log-prob correction of standard SAC (Haarnoja et al. 2018)."""
+
+    def __init__(self, state_dim, action_dim, hidden=256, log_std_min=-5, log_std_max=2):
+        super().__init__()
+        self.log_std_min, self.log_std_max = log_std_min, log_std_max
+        self.trunk = nn.Sequential(
+            nn.Linear(state_dim, hidden), nn.ReLU(),
+            nn.Linear(hidden, hidden), nn.ReLU(),
+        )
+        self.mu_head = nn.Linear(hidden, action_dim)
+        self.log_std_head = nn.Linear(hidden, action_dim)
+
+    def forward(self, s):
+        h = self.trunk(s)
+        return self.mu_head(h), self.log_std_head(h).clamp(self.log_std_min, self.log_std_max)
+
+    def sample(self, s):
+        mu, log_std = self(s)
+        dist = Normal(mu, log_std.exp())
+        u = dist.rsample()
+        a = torch.tanh(u)
+        logp = (dist.log_prob(u) - torch.log(1 - a.pow(2) + 1e-6)).sum(-1, keepdim=True)
+        return a, logp
+
+
+def parse_action_residual(
+    action_vector: torch.Tensor,
+    num_layers: int,
+    num_blocks: int,
+    sigma_ref: float,
+    adaptive_sigma: bool = False,
+    ablation_mode: str = "none",
+    layer_prior: float = 5.0,
+    layer_scale: float = 3.0,
+    block_scale: float = 2.0,
+    beta_max: float = 1.5,
+    pooled_release: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, float, float]:
+    """
+    Residual parameterization for a in [-1, 1]^d: a = 0 reproduces the static DP-Forward-style
+    mechanism (last layer, uniform blocks), the controller learns bounded deviations from it.
+    """
+    a_layer = action_vector[:num_layers]
+    a_block = action_vector[num_layers:num_layers + num_blocks]
+    a_beta = action_vector[num_layers + num_blocks]
+
+    if ablation_mode == "no_alf":
+        layer_weights = torch.zeros(num_layers, device=action_vector.device)
+        layer_weights[-1] = 1.0
+    else:
+        prior = torch.zeros(num_layers, device=action_vector.device)
+        prior[-1] = layer_prior
+        layer_weights = F.softmax(prior + layer_scale * a_layer, dim=-1)
+
+    if ablation_mode == "no_sana":
+        block_shares = torch.full((num_blocks,), 1.0 / num_blocks, device=action_vector.device)
+        beta = 0.0
+    else:
+        block_shares = F.softmax(block_scale * a_block, dim=-1)
+        if pooled_release:
+            # pooling mix gamma in [0, beta_max]; a <= 0 keeps the [CLS] vector (DP-Forward)
+            beta = float((beta_max * a_beta.clamp(min=0.0)).item())
+        else:
+            beta = float((0.5 * beta_max * (a_beta + 1.0)).item())
+
+    sigma = sigma_ref
+    if adaptive_sigma:
+        sigma = float((sigma_ref * (1.05 + 0.25 * action_vector[num_layers + num_blocks + 1])).item())
+    return layer_weights.detach().clone(), block_shares.detach().clone(), sigma, beta
+
+
+def semantic_pool(
+    fused: torch.Tensor,
+    attention_outputs: Tuple[torch.Tensor],
+    layer_weights: torch.Tensor,
+    attention_mask: torch.Tensor,
+    gamma: float,
+    pool_index: int = 0,
+    token_mask: torch.Tensor = None,
+) -> torch.Tensor:
+    """
+    Semantics-aware pooling: (1 - gamma) * h_CLS + gamma * sum_i pi_i h_i, where pi is the
+    attention-derived importance of token i (SANA mask inverted, restricted to real tokens).
+    gamma = 0 gives the [CLS] vector used by DP-Forward. For decoder-only models pool_index = -1
+    (last token, left padding) and token_mask excludes the BOS attention sink.
+    """
+    cls = fused[:, pool_index]
+    if attention_outputs is None or gamma <= 0.0:
+        return cls
+    attn_w = layer_weights[1:1 + len(attention_outputs)]
+    attn_w = attn_w / attn_w.sum().clamp_min(1e-8)
+    importance = 1.0 - compute_attention_sensitivity(attention_outputs, attn_w, pool_index).squeeze(-1)  # [B, N]
+    mask = attention_mask if token_mask is None else token_mask
+    importance = importance * mask.to(importance.dtype)
+    pi = importance / importance.sum(dim=1, keepdim=True).clamp_min(1e-8)
+    return (1.0 - gamma) * cls + gamma * torch.einsum("bn,bnd->bd", pi, fused)
+
+
+def release_pooled(
+    pooled: torch.Tensor,
+    block_shares: torch.Tensor,
+    total_norm_c: float,
+    noise_multiplier: float,
+) -> torch.Tensor:
+    """
+    Block budget allocation on the pooled vector: block k is scaled by sqrt(K p_k), then the whole
+    vector is clipped to norm C and N(0, sigma^2 C^2) is added. Uniform shares reproduce
+    DP-Forward's output perturbation exactly; the sensitivity is C for any shares.
+    """
+    batch_size, hidden_dim = pooled.shape
+    num_blocks = block_shares.numel()
+    scale = torch.sqrt(num_blocks * block_shares).to(pooled.dtype).repeat_interleave(hidden_dim // num_blocks)
+    z = pooled * scale
+    clip = (total_norm_c / (z.norm(dim=1, keepdim=True) + 1e-6)).clamp(max=1.0)
+    return z * clip + torch.randn_like(z) * (noise_multiplier * total_norm_c)

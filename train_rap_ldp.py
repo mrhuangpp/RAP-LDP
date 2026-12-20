@@ -1,1678 +1,833 @@
 #!/usr/bin/env python3
 """
-RAP-LDP Training Script
-Training script for Adaptive Differential Privacy Forward Pass using Reinforcement Learning
+RAP-LDP training script for privacy-preserving fine-tuning of Pre-trained Language Models (PLMs).
+
+Key properties:
+  * Sensitivity-invariant representation control: residual-prior adaptive layer fusion,
+    pre-clipping semantics-aware signal scaling, and simplex-constrained sequence-block
+    Frobenius-norm clipping (sum_k C_k^2 = C^2) with isotropic Gaussian noise N(0, sigma^2 C^2 I).
+  * Client-side one-time Randomized Response (RR) label protection (default p = 0.9, eps_label = ln 9).
+  * Post-processing-only SAC controller with pre-release privacy budget admission.
+  * Separate reporting of unconditional local (SeqLDP) and DP-Forward shuffle-model central budgets.
 """
 
 import argparse
+import copy
+import ctypes
+import ctypes.util
+import json
 import math
 import os
 import random
-import copy
-import json
-from pathlib import Path
+import time
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
+from datasets import load_dataset
 from torch.utils.data import DataLoader
 from tqdm import tqdm
+from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
 
-from transformers import (
-    AutoConfig,
-    AutoTokenizer,
-    AutoModelForSequenceClassification,
-    AutoModelForCausalLM,
-    Trainer,
-    TrainingArguments,
-    DataCollatorWithPadding,
-    get_linear_schedule_with_warmup,
-)
-from datasets import load_dataset
-
+from privacy_accounting import RDPFilter, ReleaseLedger, calibrate_sigma, rr_keep_prob
 from rap_ldp_components import (
-    SharedStateEncoder,
     ReplayBuffer,
-    SACActor,
-    SACCritic,
     RunningMeanStd,
-    compute_embedding_norm_stats,
+    SquashedGaussianActor,
+    SACCritic,
+    SharedStateEncoder,
+    apply_rap_ldp,
+    release_pooled,
+    semantic_pool,
     build_state_vector,
-    parse_action,
-    apply_rl_dp_forward,
+    compute_embedding_norm_stats,
     compute_reward,
-    compute_attention_entropy,
+    parse_action_residual,
 )
-from ldp_mechanisms import get_noise_multiplier
-from prv_accountant import Accountant, PRVAccountant
-from prv_accountant.privacy_random_variables import PoissonSubsampledGaussianMechanism
 
-# Try to import opacus RDPAccountant (not strictly required, prefer prv_accountant)
-try:
-    from opacus.accountants import RDPAccountant
-    OPACUS_AVAILABLE = True
-except ImportError:
-    OPACUS_AVAILABLE = False
-    # opacus is no longer strictly required as we use prv_accountant
-
-
-try:
-    import wandb
-    WANDB_AVAILABLE = True
-except ImportError:
-    WANDB_AVAILABLE = False
-    print("Warning: wandb not available. Install with: pip install wandb")
+TASK_KEYS = {"sst2": ("sentence", None), "imdb": ("text", None), "qqp": ("question1", "question2")}
 
 
 # ---------------------------------------------------------------------------- #
-# Privacy Accountant
+# Model wrapper
 # ---------------------------------------------------------------------------- #
 
-class NumericalPrivacyAccountant:
-    """
-    Use prv_accountant (based on numerical methods/PLD) for accurate heterogeneous privacy composition.
-    Supports dynamic noise multipliers and sampling rates.
-    """
+class RAPLDPClassifier(nn.Module):
+    """Split forward architecture: local encoder (all layers) before perturbation, server task head after noise.
 
-    def __init__(self, delta: float = 1e-5):
-        self.delta = delta
-        self.history = []  # List of tuples: (noise_multiplier, sample_rate, num_steps)
-        self.total_steps = 0  # Total steps
-
-    def step(self, noise_multiplier: float, sample_rate: float):
-        """Record a privacy step"""
-        self.total_steps += 1
-
-        # Debug print (every 100 steps)
-        if self.total_steps % 100 == 1:
-            print(f"[PrivacyDebug] Step {self.total_steps}: nm={noise_multiplier:.4f}, sr={sample_rate:.6f}")
-
-        # If history is not empty, check if we can merge with the last record
-        if self.history:
-            last_nm, last_sr, last_n = self.history[-1]
-            # If noise multiplier and sampling rate are the same (allow minor error), merge
-            # Relax merge tolerance to avoid failure due to minor floating point differences
-            if abs(last_nm - noise_multiplier) < 1e-4 and abs(last_sr - sample_rate) < 1e-6:
-                self.history[-1] = (last_nm, last_sr, last_n + 1)
-                return
-
-        # Otherwise create a new record
-        self.history.append((noise_multiplier, sample_rate, 1))
-
-    def get_epsilon(self, delta: float = None) -> float:
-        """Calculate consumed privacy budget"""
-        if delta is None:
-            delta = self.delta
-
-        if not self.history:
-            if self.total_steps > 10:
-                print(f"[EpsilonDebug] History is EMPTY after {self.total_steps} steps!")
-            return 0.0
-
-        # Try using prv_accountant
-        try:
-            prvs = []
-            nums = []
-
-            for nm, sr, n in self.history:
-                if nm <= 1e-8: nm = 1e-8
-                prv = PoissonSubsampledGaussianMechanism(noise_multiplier=nm, sampling_probability=sr)
-                prvs.append(prv)
-                nums.append(n)
-
-            accountant = PRVAccountant(
-                prvs=prvs,
-                max_self_compositions=nums,
-                eps_error=0.1,
-                delta_error=1e-10
-            )
-
-            _, eps_estimate, _ = accountant.compute_epsilon(delta=delta, num_self_compositions=nums)
-
-            if self.total_steps % 100 == 1:
-                print(f"[EpsilonDebug] Step {self.total_steps}: History len={len(self.history)}, PRV eps={eps_estimate:.4f}")
-
-            if eps_estimate > 0:
-        return eps_estimate
-        elif self.total_steps > 10:
-            print(f"[EpsilonDebug] WARNING: PRV returned 0.0 after {self.total_steps} steps!")
-        except Exception as e:
-            print(f"[PrivacyWarning] PRVAccountant failed: {e}")
-
-        # Fallback: if PRV fails or returns 0, and opacus is installed, try using RDP
-        if OPACUS_AVAILABLE:
-            try:
-                rdp = RDPAccountant()
-                # Reconstruct RDP history
-                for nm, sr, n in self.history:
-                    # RDPAccountant.step(noise_multiplier, sample_rate)
-                    # But opacus usually accumulates step. Here we simulate the accumulation.
-                    # For simplicity, we manually calculate historical RDP
-                    pass
-                # Since the Opacus RDP interface is complex, we use a simplified RDP calculation function
-                from opacus.accountants.analysis import rdp as rdp_analysis
-                from opacus.accountants.analysis import gmp as gmp_analysis
-
-                # Calculate alphas
-                alphas = [1 + x / 10.0 for x in range(1, 100)] + list(range(12, 64))
-                rdp_total = 0.0
-
-                for nm, sr, n in self.history:
-                    rdp_step = rdp_analysis.compute_rdp(q=sr, noise_multiplier=nm, steps=n, orders=alphas)
-                    rdp_total += rdp_step
-
-                eps, _ = rdp_analysis.get_privacy_spent(orders=alphas, rdp=rdp_total, delta=delta)
-                return eps
-            except Exception as e:
-                print(f"[PrivacyWarning] RDP fallback failed: {e}")
-
-        return 0.0
-
-
-# ---------------------------------------------------------------------------- #
-# Modified BERT Model with RL-DP-Forward
-# ---------------------------------------------------------------------------- #
-
-class BertModelWithRLDPForward(nn.Module):
-    """
-    Wrap BERT model to support RL-DP-Forward
-    Collect layer outputs, apply RL-controlled perturbation
+    Decoder-only models (Llama) use left padding and the last token as the pooled position; the
+    released vector is the post-norm last-token state and the post-noise part is the score layer.
     """
 
-    def __init__(self, base_model, num_layers: int = 12):
+    def __init__(self, base_model, release="tokens", bos_token_id=None):
         super().__init__()
         self.base_model = base_model
-        self.num_layers = num_layers
+        self.release = release
         self.config = base_model.config
-
-    def forward(
-        self,
-        input_ids=None,
-        attention_mask=None,
-        token_type_ids=None,
-        position_ids=None,
-        head_mask=None,
-        inputs_embeds=None,
-        output_attentions=None,
-        output_hidden_states=True,  # Must be True to collect output from each layer
-        return_dict=None,
-        labels=None,
-        # RAP-LDP Parameters
-        rl_layer_weights=None,
-        rl_norm_constants=None,
-        rl_noise_multiplier=None,
-        rl_attn_influence=None,  # New: Attention influence factor
-        device=None,
-    ):
-        """
-        Forward pass, apply RAP-LDP
-
-        Args:
-            rl_layer_weights: Layer weights [L]，If None, use uniform weights
-            rl_norm_constants: Block normalization constants [k]，If None, use default values
-            rl_noise_multiplier: Noise multiplier, if None, no noise is added
-            rl_attn_influence: Attention influence factor, if None, not used
-        """
-        from transformers.modeling_outputs import SequenceClassifierOutput, CausalLMOutputWithCrossAttentions
-
-        # ------------------------------------------------------------------
-        # Adapt for GPT-2 (Causal LM)
-        # ------------------------------------------------------------------
-        if hasattr(self.base_model, 'transformer') and hasattr(self.base_model, 'lm_head'):
-            transformer = self.base_model.transformer
-
-            # GPT-2 forward
-            outputs = transformer(
-                input_ids=input_ids,
-                past_key_values=None,
-                attention_mask=attention_mask,
-                token_type_ids=token_type_ids,
-                position_ids=position_ids,
-                head_mask=head_mask,
-                inputs_embeds=inputs_embeds,
-                output_attentions=output_attentions,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-
-            hidden_states = outputs.hidden_states
-
-            # Prepare layer_outputs
-            # GPT-2 hidden_states: (initial_embeds, h_0, h_1, ..., h_n)
-            layer_outputs = list(hidden_states)
-
-            # Apply RAP-LDP
-            if rl_layer_weights is not None and rl_norm_constants is not None and rl_noise_multiplier is not None:
-                # ... (Same logic as BERT, ensure detach) ...
-                rl_layer_weights = rl_layer_weights.detach().clone().requires_grad_(False)
-                rl_norm_constants = rl_norm_constants.detach().clone().requires_grad_(False)
-
-                num_collected_layers = len(layer_outputs)
-                if len(rl_layer_weights) != num_collected_layers:
-                    # Simple length alignment logic
-                    if len(rl_layer_weights) < num_collected_layers:
-                        extra = num_collected_layers - len(rl_layer_weights)
-                        rl_layer_weights = torch.cat([
-                            rl_layer_weights,
-                            torch.ones(extra, device=rl_layer_weights.device, requires_grad=False) / extra
-                        ])
-                    else:
-                        rl_layer_weights = rl_layer_weights[:num_collected_layers]
-                    rl_layer_weights = F.softmax(rl_layer_weights, dim=-1).detach().clone().requires_grad_(False)
-
-                perturbed_hidden = apply_rl_dp_forward(
-                    layer_outputs=layer_outputs,
-                    layer_weights=rl_layer_weights,
-                    norm_constants=rl_norm_constants,
-                    noise_multiplier=rl_noise_multiplier,
-                    device=device or next(self.base_model.parameters()).device,
-                    attention_outputs=outputs.attentions,
-                    attn_influence=rl_attn_influence if rl_attn_influence is not None else 0.0,
-                )
+        self.bos_token_id = bos_token_id
+        self.frozen_pre_noise = False
+        for name in ("bert", "roberta", "distilbert"):
+            if hasattr(base_model, name):
+                self.encoder, self.arch = getattr(base_model, name), name
+                break
+        else:
+            if getattr(base_model.config, "model_type", None) in ("llama", "qwen2", "qwen3") and release == "pooled":
+                self.encoder, self.arch = base_model.model, "decoder"
             else:
-                perturbed_hidden = hidden_states[-1]
+                raise ValueError("Unsupported architecture")
 
-            # GPT-2 LM Head
-            lm_logits = self.base_model.lm_head(perturbed_hidden)
+    def freeze_token_backbone(self):
+        if self.arch != "bert" or self.release != "tokens":
+            raise ValueError("Frozen local experiment requires BERT token release")
+        self.frozen_pre_noise = True
+        # BertModel.forward would otherwise run its pooler on the unperturbed state.
+        self.post_pooler = self.encoder.pooler
+        self.encoder.pooler = None
+        self.requires_grad_(False)
+        for p in self.post_noise_parameters():
+            p.requires_grad_(True)
+        self.train(self.training)
 
-            loss = None
-            if labels is not None:
-                # Shift so that tokens < n predict n
-                shift_logits = lm_logits[..., :-1, :].contiguous()
-                shift_labels = labels[..., 1:].contiguous()
-                loss_fct = nn.CrossEntropyLoss()
-                loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
+    def train(self, mode=True):
+        super().train(mode)
+        if self.frozen_pre_noise:
+            self.encoder.eval()
+        return self
 
-            return CausalLMOutputWithCrossAttentions(
-                loss=loss,
-                logits=lm_logits,
-                past_key_values=outputs.past_key_values,
-                hidden_states=hidden_states,
-                attentions=outputs.attentions,
-            )
+    def bert_pooler(self):
+        return self.post_pooler if self.frozen_pre_noise else self.encoder.pooler
 
-        # ------------------------------------------------------------------
-        # Original BERT/RoBERTa/DistilBERT logic
-        # ------------------------------------------------------------------
-        # Call the BERT part of the base model, collect output from each layer
-        if hasattr(self.base_model, 'bert'):
-            encoder = self.base_model.bert
-        elif hasattr(self.base_model, 'roberta'):
-            encoder = self.base_model.roberta
-        elif hasattr(self.base_model, 'distilbert'):
-            encoder = self.base_model.distilbert
-        else:
-            # Try using base_model directly (e.g., some specific structures)
-            encoder = self.base_model
+    def post_noise_parameters(self):
+        if self.arch == "decoder":
+            return [p for p in self.base_model.score.parameters() if p.requires_grad]
+        if self.arch == "bert":
+            return list(self.bert_pooler().parameters()) + list(self.base_model.classifier.parameters())
+        if self.arch == "distilbert":
+            return list(self.base_model.pre_classifier.parameters()) + list(self.base_model.classifier.parameters())
+        return list(self.base_model.classifier.parameters())
 
-        # Build forward parameter dictionary
-        forward_kwargs = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-            "head_mask": head_mask,
-            "inputs_embeds": inputs_embeds,
-            "output_attentions": output_attentions,
-            "output_hidden_states": True,
-            "return_dict": True,
-        }
+    def head(self, h):
+        if self.arch == "bert":
+            return self.base_model.classifier(self.base_model.dropout(self.bert_pooler()(h)))
+        if self.arch == "roberta":
+            return self.base_model.classifier(h)
+        x = F.relu(self.base_model.pre_classifier(h[:, 0]))
+        return self.base_model.classifier(self.base_model.dropout(x))
 
-        # Check if DistilBERT
-        is_distilbert = hasattr(self.base_model, 'distilbert') or \
-            (hasattr(self.base_model.config, 'model_type') and self.base_model.config.model_type == 'distilbert')
+    def pre_head(self, x):
+        """Pre-noise part of the task head applied to a pooled vector (DP-Forward 'output' position)."""
+        if self.arch == "decoder":
+            return x
+        if self.arch == "bert":
+            return torch.tanh(self.encoder.pooler.dense(x))
+        if self.arch == "roberta":
+            c = self.base_model.classifier
+            return torch.tanh(c.dense(c.dropout(x)))
+        return F.relu(self.base_model.pre_classifier(x))
 
-        # DEBUG PRINTS
-        # print(f"DEBUG: Model type check. is_distilbert={is_distilbert}")
-        # print(f"DEBUG: base_model type: {type(self.base_model)}")
-        # if hasattr(self.base_model, 'config'):
-        #     print(f"DEBUG: config.model_type: {getattr(self.base_model.config, 'model_type', 'N/A')}")
+    def post_head(self, r):
+        if self.arch == "decoder":
+            return self.base_model.score(r)
+        if self.arch == "bert":
+            return self.base_model.classifier(self.base_model.dropout(r))
+        if self.arch == "roberta":
+            c = self.base_model.classifier
+            return c.out_proj(c.dropout(r))
+        return self.base_model.classifier(self.base_model.dropout(r))
 
-        if position_ids is not None:
-            if not is_distilbert:
-                forward_kwargs["position_ids"] = position_ids
+    def forward(self, input_ids, attention_mask, mech, need_attentions):
+        if self.arch == "decoder":
+            return self.forward_decoder(input_ids, attention_mask, mech, need_attentions)
+        if self.frozen_pre_noise:
+            if mech.get("standard_normal_like") is None or mech["sigma"] <= 0:
+                raise ValueError("Frozen token release requires private Gaussian noise")
+            with torch.no_grad():
+                released = self.release_tokens(input_ids, attention_mask, mech, need_attentions)
+            return self.head(released), released
+        out = self.encoder(input_ids=input_ids, attention_mask=attention_mask,
+                           output_hidden_states=True, output_attentions=need_attentions, return_dict=True)
+        if self.release == "pooled":
+            fused = torch.zeros_like(out.hidden_states[0])
+            for w, h in zip(mech["w"], out.hidden_states):
+                fused = fused + w * h
+            pooled = semantic_pool(fused, out.attentions if need_attentions else None, mech["w"],
+                                   attention_mask, mech["beta"])
+            released = release_pooled(self.pre_head(pooled), mech["p"], mech["C"], mech["sigma"])
+            return self.post_head(released), released
+        released = self.perturb_tokens(out, mech, need_attentions)
+        return self.head(released), released
 
-        if token_type_ids is not None:
-            if not is_distilbert:
-                # Additional check to ensure safety
-                if hasattr(encoder, 'embeddings') and hasattr(encoder.embeddings, 'token_type_ids'):
-                    forward_kwargs["token_type_ids"] = token_type_ids
-                elif hasattr(self.base_model.config, 'type_vocab_size') and self.base_model.config.type_vocab_size > 0:
-                    # Compatible with RoBERTa etc.
-                    forward_kwargs["token_type_ids"] = token_type_ids
+    def release_tokens(self, input_ids, attention_mask, mech, need_attentions):
+        out = self.encoder(input_ids=input_ids, attention_mask=attention_mask,
+                           output_hidden_states=True, output_attentions=need_attentions, return_dict=True)
+        return self.perturb_tokens(out, mech, need_attentions)
 
-        bert_outputs = encoder(**forward_kwargs)
-
-        # Get output from each layer
-        # hidden_states: tuple of [B, L, D] for each layer
-        hidden_states = bert_outputs.hidden_states  # tuple of (embedding, layer_0, ..., layer_11)
-
-        # Prepare candidate layer outputs (including embedding layer and all encoder layers)
-        layer_outputs = []
-        # 1. Embedding layer
-        layer_outputs.append(hidden_states[0])
-        # 2. Encoder layers (skip embedding, start from layer 1)
-        for i in range(1, len(hidden_states)):
-            layer_outputs.append(hidden_states[i])
-
-        if rl_layer_weights is not None and rl_norm_constants is not None and rl_noise_multiplier is not None:
-            # Ensure tensors are detached from computation graph (prevent backward errors)
-            rl_layer_weights = rl_layer_weights.detach().clone().requires_grad_(False)
-            rl_norm_constants = rl_norm_constants.detach().clone().requires_grad_(False)
-
-            # Ensure layer count matches
-            num_collected_layers = len(layer_outputs)
-            if len(rl_layer_weights) != num_collected_layers:
-                # Adjust weight count
-                if len(rl_layer_weights) < num_collected_layers:
-                    # Extend weights (uniform distribution)
-                    extra = num_collected_layers - len(rl_layer_weights)
-                    rl_layer_weights = torch.cat([
-                        rl_layer_weights,
-                        torch.ones(extra, device=rl_layer_weights.device, requires_grad=False) / extra
-                    ])
-                    rl_layer_weights = F.softmax(rl_layer_weights, dim=-1).detach().clone().requires_grad_(False)
-                else:
-                    # Truncate weights
-                    rl_layer_weights = rl_layer_weights[:num_collected_layers]
-                    rl_layer_weights = F.softmax(rl_layer_weights, dim=-1).detach().clone().requires_grad_(False)
-
-            # Apply RAP-LDP
-            perturbed_hidden = apply_rl_dp_forward(
-                layer_outputs=layer_outputs,
-                layer_weights=rl_layer_weights,
-                norm_constants=rl_norm_constants,
-                noise_multiplier=rl_noise_multiplier,
-                device=device or next(self.base_model.parameters()).device,
-                attention_outputs=bert_outputs.attentions,  # Pass Attention outputs
-                attn_influence=rl_attn_influence if rl_attn_influence is not None else 0.0,  # Pass Attention influence factor
-            )
-        else:
-            # Do not use RL, directly use the output of the last layer
-            perturbed_hidden = hidden_states[-1]
-
-        # Use perturbed hidden states for classification
-        # Adapt to classifier architectures of different models
-        if hasattr(self.base_model, 'bert'):
-            # BERT: Use pooler to extract and transform [CLS] token
-        pooler_output = self.base_model.bert.pooler(perturbed_hidden)
-        logits = self.base_model.classifier(pooler_output)
-        elif hasattr(self.base_model, 'roberta'):
-            # RoBERTa: Classifier extracts [CLS] internally, needs 3D tensor input
-            logits = self.base_model.classifier(perturbed_hidden)
-        elif hasattr(self.base_model, 'distilbert'):
-            # DistilBERT: Manually extract [CLS] and pass through pre_classifier
-            pooler_output = perturbed_hidden[:, 0, :]
-            pooler_output = self.base_model.pre_classifier(pooler_output)
-            pooler_output = nn.ReLU()(pooler_output)
-            logits = self.base_model.classifier(pooler_output)
-        else:
-            # General processing: manually extract [CLS] token
-            pooler_output = perturbed_hidden[:, 0, :]
-        logits = self.base_model.classifier(pooler_output)
-
-        # Calculate loss
-        loss = None
-        if labels is not None:
-            loss_fct = nn.CrossEntropyLoss(reduction='mean')  # Explicitly specify reduction='mean' to ensure a scalar is returned
-            loss = loss_fct(logits.view(-1, self.config.num_labels), labels.view(-1))
-            # Ensure loss is a scalar (handle potential numerical issues)
-            if loss.dim() > 0:
-                loss = loss.mean()
-
-        # Return results
-        from transformers.modeling_outputs import SequenceClassifierOutput
-        return SequenceClassifierOutput(
-            loss=loss,
-            logits=logits,
-            hidden_states=hidden_states,  # Keep original hidden states for state construction
-            attentions=bert_outputs.attentions,
+    @staticmethod
+    def perturb_tokens(out, mech, need_attentions):
+        return apply_rap_ldp(
+            layer_outputs=list(out.hidden_states),
+            layer_weights=mech["w"],
+            block_shares=mech["p"],
+            total_norm_c=mech["C"],
+            noise_multiplier=mech["sigma"],
+            attention_outputs=out.attentions if need_attentions else None,
+            attn_influence=mech["beta"],
+            standard_normal_like=mech.get("standard_normal_like"),
         )
+
+    def forward_decoder(self, input_ids, attention_mask, mech, need_attentions):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = self.encoder(input_ids=input_ids, attention_mask=attention_mask,
+                               output_hidden_states=True, output_attentions=need_attentions, return_dict=True)
+        hs = out.hidden_states  # embeddings + one entry per layer; the last one is already final-normed
+        fused = torch.zeros_like(hs[-1], dtype=torch.float32)
+        for i, (w, h) in enumerate(zip(mech["w"], hs)):
+            if i < len(hs) - 1:
+                if float(w) < 1e-6:
+                    continue
+                h = self.encoder.norm(h)  # intermediate residual streams brought to the final-norm scale
+            fused = fused + w * h.float()
+        # BOS is an attention sink in decoder-only models; it is excluded from the semantic weights
+        token_mask = attention_mask if self.bos_token_id is None else attention_mask * (input_ids != self.bos_token_id)
+        pooled = semantic_pool(fused, out.attentions if need_attentions else None, mech["w"],
+                               attention_mask, mech["beta"], pool_index=-1, token_mask=token_mask)
+        if mech.get("no_dp"):
+            released = pooled
+        else:
+            released = release_pooled(pooled, mech["p"], mech["C"], mech["sigma"])
+        return self.post_head(released), released
 
 
 # ---------------------------------------------------------------------------- #
-# Training Loop with RL-DP-Forward
+# Data
 # ---------------------------------------------------------------------------- #
 
-def train_rl_dp_forward(args):
-    """Main training loop"""
-    use_gen_bleu = (args.task_name in ["e2e_nlg", "dart"]) and (not args.disable_gen_bleu)
-    # Initialize WandB
-    if args.use_wandb and WANDB_AVAILABLE:
-        import time
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        run_name = args.wandb_run_name or f"bert-{args.task_name}_eps{args.epsilon}_{timestamp}"
-        wandb.init(
-            project=args.wandb_project,
-            name=run_name,
-            entity=args.wandb_entity,
-            config=vars(args),
-            tags=[args.task_name, f"eps{args.epsilon}", "RL-DP-Forward"],
-            resume="allow",  # Allow resume, but don't force
-            id=None,  # Let wandb generate unique ID
-        )
-        print(f"WandB initialized: project={args.wandb_project}, run={run_name}")
-    elif args.use_wandb and not WANDB_AVAILABLE:
-        print("Warning: --use_wandb specified but wandb not installed. Install with: pip install wandb")
+def load_task(args, tokenizer):
+    if args.task_name == "imdb":
+        raw = load_dataset("imdb")
+        train, test = raw["train"], raw["test"]
+    else:
+        raw = load_dataset("glue", args.task_name)
+        train, test = raw["train"], raw["validation"]
+    k1, k2 = TASK_KEYS[args.task_name]
 
-    # Set random seed
+    def tok(ex):
+        # trailing spaces would make a whitespace token the pooled last token of a decoder-only model
+        texts = tuple([t.strip() for t in ex[k]] for k in (k1, k2) if k is not None)
+        return tokenizer(*texts, truncation=True, padding="max_length", max_length=args.max_seq_length)
+
+    keep = ["input_ids", "attention_mask", "label"]
+    train = train.map(tok, batched=True, remove_columns=[c for c in train.column_names if c != "label"])
+    test = test.map(tok, batched=True, remove_columns=[c for c in test.column_names if c != "label"])
+    train.set_format("torch", columns=keep)
+    test.set_format("torch", columns=keep)
+    return train, test
+
+
+def randomize_labels(labels: np.ndarray, eps_label: float, num_labels: int, seed: int):
+    """Randomized response, applied once before training (DP-Forward, Theorem 2 / sanitize_labels)."""
+    rng = np.random.RandomState(seed)
+    keep_p = rr_keep_prob(eps_label, num_labels)
+    flip = rng.rand(len(labels)) > keep_p
+    offset = rng.randint(1, num_labels, size=len(labels))
+    noisy = np.where(flip, (labels + offset) % num_labels, labels)
+    return noisy, float(flip.mean())
+
+
+# ---------------------------------------------------------------------------- #
+# Training
+# ---------------------------------------------------------------------------- #
+
+class PrivateGaussian:
+    """System OpenSSL CSPRNG, followed by finite-precision Box-Muller on device.
+
+    The system RNG is not seeded or checkpointed by the experiment. This is a
+    research implementation of the Gaussian mechanism, not a hardened sampler.
+    """
+
+    def __init__(self):
+        library = ctypes.util.find_library("crypto")
+        if not library:
+            raise RuntimeError("Frozen Gaussian release requires system libcrypto")
+        self._lib = ctypes.CDLL(library)
+        self._rand_bytes = self._lib.RAND_bytes
+        self._rand_bytes.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        self._rand_bytes.restype = ctypes.c_int
+
+    def __call__(self, tensor):
+        n = tensor.numel()
+        raw = np.empty(2 * ((n + 1) // 2), dtype=np.int64)
+        if self._rand_bytes(raw.ctypes.data, raw.nbytes) != 1:
+            raise RuntimeError("OpenSSL private Gaussian randomness unavailable")
+        bits = torch.from_numpy(raw).to(tensor.device)
+        uniform = ((bits >> 12).to(torch.float64) + (2.0**51 + 0.5)) * 2.0**-52
+        u, v = uniform.chunk(2)
+        radius = torch.sqrt(-2 * u.log())
+        angle = (2 * math.pi) * v
+        return torch.cat((radius * angle.cos(), radius * angle.sin()))[:n].reshape(tensor.shape)
+
+
+def private_binary_rr(labels, eps_label):
+    rng = random.SystemRandom()
+    keep = rr_keep_prob(eps_label, 2)
+    return [int(y) ^ int(rng.random() >= keep) for y in labels]
+
+
+def evaluate(model, loader, mech, device, need_attn, add_noise=True):
+    model.eval()
+    correct, total = 0, 0
+    m = dict(mech) if add_noise else dict(mech, sigma=0.0)
+    with torch.no_grad():
+        for batch in loader:
+            logits, _ = model(batch["input_ids"].to(device), batch["attention_mask"].to(device), m, need_attn)
+            correct += (logits.argmax(-1).cpu() == batch["label"]).sum().item()
+            total += batch["label"].numel()
+    model.train()
+    return correct / total
+
+
+def train(args):
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-
-    # Set GPU
-    # Method 1: If GPU specified via command line args, set env var
-    if args.gpu_ids:
-        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu_ids
-        print(f"Set CUDA_VISIBLE_DEVICES={args.gpu_ids}")
-
-    # Method 2: If env var already set, use it
-    if "CUDA_VISIBLE_DEVICES" in os.environ:
-        gpu_list = os.environ["CUDA_VISIBLE_DEVICES"].split(',')
-        num_gpus = len([g for g in gpu_list if g.strip()])
-        print(f"Using {num_gpus} GPU(s): {os.environ['CUDA_VISIBLE_DEVICES']}")
-        print(f"GPUs will be visible as cuda:0, cuda:1, ...")
-
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    print(f"Primary device: {device}")
-    print(f"Reward mode: {args.reward_mode}")
-    use_rl = not args.disable_rl
-    print(f"RL enabled: {use_rl}")
-
-    # Load model and tokenizer
-    config = AutoConfig.from_pretrained(args.model_name)
-    config.num_labels = args.num_labels
-    config.output_attentions = True  # [Critical] Enable Attention output
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
-
-    # GPT-2 pad_token setting
-    if "gpt2" in args.model_name:
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
-            config.pad_token_id = tokenizer.eos_token_id
-
-    if "gpt2" in args.model_name:
-        base_model = AutoModelForCausalLM.from_pretrained(
-            args.model_name,
-            config=config,
-        )
+    torch.cuda.manual_seed_all(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out_dir = Path(args.output_dir)
+    frozen_arm = args.frozen_local
+    learned_sigma = frozen_arm == "sac_learned" if frozen_arm else args.sigma_mode == "adaptive"
+    if args.replay_sigma is not None and (not math.isfinite(args.replay_sigma) or args.replay_sigma <= 0
+            or args.no_dp or frozen_arm or args.sigma_mode != "fixed"):
+        raise ValueError("--replay_sigma requires a positive fixed multiplier in the trainable DP protocol")
+    if args.static_block_shares is not None and (not args.disable_rl or frozen_arm
+            or len(args.static_block_shares) != args.num_blocks
+            or not all(math.isfinite(v) and v > 0 for v in args.static_block_shares)
+            or not math.isclose(sum(args.static_block_shares), 1.0, abs_tol=1e-7)):
+        raise ValueError("Static block shares must be positive, sum to one, and match --num_blocks with --disable_rl")
+    if frozen_arm:
+        from local_gdp_admission import LocalGDPAdmission
+        if (args.task_name != "sst2" or args.model_name != "bert-base-uncased" or args.num_labels != 2
+                or args.release != "tokens" or args.no_dp or args.lora_r or args.holdout_frac
+                or args.sigma_mode != "fixed" or args.disable_rl or args.label_eps <= 0 or args.norm_c <= 0
+                or args.static_last_k != 1 or args.static_beta != 0):
+            raise ValueError("Use --frozen_local with BERT SST-2/token and the frozen-arm controls only")
+        if frozen_arm == "sac_scheduled" and args.num_epochs != 3:
+            raise ValueError("The [0.8, 1, 1.2] relative cost schedule requires three epochs")
+        # Logs may be in the parent, but each trial's result directory must not exist.
+        out_dir.mkdir(parents=True, exist_ok=False)
+        use_rl = frozen_arm != "static_fixed"
+        private_gaussian = PrivateGaussian()
     else:
-        base_model = AutoModelForSequenceClassification.from_pretrained(
-            args.model_name,
-            config=config,
-        )
-
-    model = BertModelWithRLDPForward(base_model, num_layers=config.num_hidden_layers)
-    model = model.to(device)
-
-    # Helper function: get actual model (handle DataParallel)
-    def get_model():
-        if isinstance(model, nn.DataParallel):
-            return model.module
-        return model
-
-    # Check if multi-GPU is used (via env vars or args)
-    use_multi_gpu = False
-    if "CUDA_VISIBLE_DEVICES" in os.environ:
-        gpu_list = os.environ["CUDA_VISIBLE_DEVICES"].split(',')
-        num_gpus = len([g for g in gpu_list if g.strip()])
-        use_multi_gpu = num_gpus > 1
-    elif args.gpu_ids:
-        num_gpus = len(args.gpu_ids.split(','))
-        use_multi_gpu = num_gpus > 1
-
-    # If multi-GPU, use DataParallel
-    # Note: DataParallel might affect RAP-LDP implementation, prefer single GPU or env vars
-    if use_multi_gpu and args.use_data_parallel:
-        model = nn.DataParallel(model)
-        print("Model wrapped with DataParallel")
-        # Note: when using DataParallel, access model via model.module
-
-    # Load dataset
-    if args.task_name in ["wikitext-2-raw-v1", "wikitext-103-raw-v1"]:
-        dataset = load_dataset("wikitext", args.task_name)
-    elif args.task_name == "e2e_nlg":
-        dataset = load_dataset("e2e_nlg")
-    elif args.task_name == "imdb":
-        dataset = load_dataset("imdb")
-    elif args.task_name == "dart":
-        # Compatibility for older datasets library (skip verification)
-        try:
-            dataset = load_dataset("dart", ignore_verifications=True)
-        except (TypeError, ValueError):
-            # Some versions write ignore_verifications as config name in cache
-            # Causing missing "default-ignore_verifications=True" cache config
-            dataset = load_dataset("dart")
-    else:
-        dataset = load_dataset("glue", args.task_name)
-
-    train_dataset = dataset["train"]
-    if args.task_name == "imdb":
-        eval_dataset = dataset["test"]
-    else:
-        eval_dataset = dataset["validation"]
-
-    # Task to input field mapping (supports single and pair tasks)
-    task_to_keys = {
-        "sst2": ("sentence", None),
-        "imdb": ("text", None),
-        "cola": ("sentence", None),
-        "qqp": ("question1", "question2"),
-        "mrpc": ("sentence1", "sentence2"),
-        "qnli": ("question", "sentence"),
-        "rte": ("sentence1", "sentence2"),
-        "stsb": ("sentence1", "sentence2"),
-        "mnli": ("sentence1", "sentence2"),
-        "mnli-mm": ("sentence1", "sentence2"),
-        "wikitext-2-raw-v1": ("text", None),
-        "wikitext-103-raw-v1": ("text", None),
-        "e2e_nlg": ("meaning_representation", "human_reference"),
-        "dart": ("tripleset", "annotations"),
-    }
-    if args.task_name not in task_to_keys:
-        raise ValueError(f"Unsupported task_name={args.task_name}. Supported: {list(task_to_keys.keys())}")
-    sentence1_key, sentence2_key = task_to_keys[args.task_name]
-
-    def tokenize_function(examples):
-        # DART processing (Data-to-Text with RDF triples)
-        if args.task_name == "dart":
-            # DART format:tripleset (list of triples) || annotations (list of texts)
-            # Linearize triples and use the first reference text
-            triplesets = examples[sentence1_key]
-            annotations = examples[sentence2_key]
-
-            texts = []
-            prompts = []
-            targets = []
-            for tripleset, annotation_list in zip(triplesets, annotations):
-                # Linearize triples:["subj", "pred", "obj"] -> "subj | pred | obj"
-                if isinstance(tripleset, list) and len(tripleset) > 0:
-                    triple_strs = [" | ".join(triple) for triple in tripleset]
-                    input_str = " , ".join(triple_strs)
-                else:
-                    input_str = ""
-
-                # Use the first reference text (annotations is a list of lists)
-                if isinstance(annotation_list, list) and len(annotation_list) > 0:
-                    if isinstance(annotation_list[0], dict) and "text" in annotation_list[0]:
-                        output_str = annotation_list[0]["text"]
-                    else:
-                        output_str = str(annotation_list[0])
-                else:
-                    output_str = ""
-
-                texts.append(f"{input_str} || {output_str}")
-                prompts.append(f"{input_str} ||")
-                targets.append(output_str)
-
-            outputs = tokenizer(
-                texts,
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            prompt_outputs = tokenizer(
-                prompts,
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            target_outputs = tokenizer(
-                targets,
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            # Causal LM task:labels = input_ids
-            labels = outputs["input_ids"].copy()
-            # Set padding token label to -100
-            if tokenizer.pad_token_id is not None:
-                for i, label in enumerate(labels):
-                    padding_mask = [token_id == tokenizer.pad_token_id for token_id in label]
-                    labels[i] = [-100 if is_pad else token_id for is_pad, token_id in zip(padding_mask, label)]
-            outputs["labels"] = labels
-            outputs["prompt_input_ids"] = prompt_outputs["input_ids"]
-            outputs["prompt_attention_mask"] = prompt_outputs["attention_mask"]
-            outputs["target_input_ids"] = target_outputs["input_ids"]
-            return outputs
-
-        # E2E NLG processing (Data-to-Text)
-        if args.task_name == "e2e_nlg":
-            # Linearization format: meaning_representation || human_reference
-            mrs = examples[sentence1_key]
-            refs = examples[sentence2_key]
-            # Simple linearization strategy
-            texts = [f"{mr} || {ref}" for mr, ref in zip(mrs, refs)]
-            prompts = [f"{mr} ||" for mr in mrs]
-            targets = [ref for ref in refs]
-
-            outputs = tokenizer(
-                texts,
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            prompt_outputs = tokenizer(
-                prompts,
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            target_outputs = tokenizer(
-                targets,
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            # Causal LM task:labels = input_ids
-            labels = outputs["input_ids"].copy()
-            # Set padding token label to -100，to ignore when calculating loss
-            if tokenizer.pad_token_id is not None:
-                for i, label in enumerate(labels):
-                    # Find padding positions
-                    padding_mask = [token_id == tokenizer.pad_token_id for token_id in label]
-                    # Set padding positions to -100
-                    labels[i] = [-100 if is_pad else token_id for is_pad, token_id in zip(padding_mask, label)]
-            outputs["labels"] = labels
-            outputs["prompt_input_ids"] = prompt_outputs["input_ids"]
-            outputs["prompt_attention_mask"] = prompt_outputs["attention_mask"]
-            outputs["target_input_ids"] = target_outputs["input_ids"]
-            return outputs
-
-        # GPT-2 / Causal LM task processing
-        if args.task_name.startswith("wikitext"):
-            outputs = tokenizer(
-                examples[sentence1_key],
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,
-            )
-            # Causal LM task:labels = input_ids
-            outputs["labels"] = outputs["input_ids"].copy()
-            return outputs
-
-        if sentence2_key is None:
-            # Single sentence task
-            return tokenizer(
-                examples[sentence1_key],
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,  # Return lists instead of tensors
-            )
-        else:
-            # Sentence pair task
-            return tokenizer(
-                examples[sentence1_key],
-                examples[sentence2_key],
-                truncation=True,
-                padding="max_length",
-                max_length=args.max_seq_length,
-                return_tensors=None,  # Return lists instead of tensors
-            )
-
-    # Get column names to remove (exclude label, since we need to keep it)
-    columns_to_remove = [col for col in train_dataset.column_names if col != "label"]
-
-    # Apply tokenization and remove original text fields
-    train_dataset = train_dataset.map(
-        tokenize_function,
-        batched=True,
-        remove_columns=columns_to_remove,  # Remove original columns, but keep label
-        load_from_cache_file=False,  # Do not use cache to avoid old data format issues
-    )
-    eval_dataset = eval_dataset.map(
-        tokenize_function,
-        batched=True,
-        remove_columns=columns_to_remove,
-        load_from_cache_file=False,  # Do not use cache
-    )
-
-    # Ensure column names are correct (label should already exist, no rename needed)
-    print(f"Train dataset columns: {train_dataset.column_names}")
-    print(f"Eval dataset columns: {eval_dataset.column_names}")
-
-    # Custom collate function, since we have already padded
-    def collate_fn(batch):
-        """Custom collate function, convert data to tensors"""
-        # Get all keys
-        keys = batch[0].keys()
-        collated = {}
-        for key in keys:
-            if key in ["label", "labels"]:
-                collated[key] = torch.tensor([item[key] for item in batch], dtype=torch.long)
-            else:
-                collated[key] = torch.tensor([item[key] for item in batch], dtype=torch.long)
-        return collated
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=args.train_batch_size,
-        shuffle=True,
-        collate_fn=collate_fn,
-    )
-    eval_loader = DataLoader(
-        eval_dataset,
-        batch_size=args.eval_batch_size,
-        shuffle=False,
-        collate_fn=collate_fn,
-    )
-
-    # Initialize RL components
-    num_layers = config.num_hidden_layers + 1  # +1 for embedding layer
-    num_blocks = args.num_blocks
-    encoder = None
-    sac_buffer = None
-    actor = None
-    critic = None
-    critic_target = None
-    actor_opt = None
-    critic_opt = None
-    state_norm = None
-
-    # State dimension
-    # norm_stats(7) + utility(1) + spent_eps(1) + remaining_budget_ratio(1) + eps_ratio(1) +
-    # batch_loss(1) + loss_delta(1) + grad_norm(1) + attn_entropy(1) + blocks(num_blocks)
-    # Total: 7 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + num_blocks = 15 + num_blocks
-    state_dim = 7 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + num_blocks  # 15 + num_blocks
-
-    if use_rl:
-        action_dim = num_layers + num_blocks + 1 + 1  # layer_weights + norm_constants + attn_influence + noise_multiplier
-        encoder = SharedStateEncoder(state_dim, hidden=128, embed_dim=128).to(device)
-
-    # SAC components
-    sac_buffer = ReplayBuffer(
-        max_size=args.sac_buffer_size,
-        state_dim=encoder.embed_dim,
-        action_dim=action_dim,
-        device=device,
-    )
-
-    actor = SACActor(
-        state_dim=encoder.embed_dim,
-        action_dim=action_dim,
-        hidden=128,
-    ).to(device)
-
-    critic = SACCritic(
-        state_dim=encoder.embed_dim,
-        action_dim=action_dim,
-        hidden=128,
-    ).to(device)
-
-    critic_target = copy.deepcopy(critic).to(device)
-
-    actor_opt = optim.Adam(actor.parameters(), lr=args.actor_lr)
-    critic_opt = optim.Adam(critic.parameters(), lr=args.critic_lr)
-
-    # State normalization
-    state_norm = RunningMeanStd(state_dim, device=device)
-
-    # Optimizer
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
-
-    # Learning rate scheduler (warmup)
-    # Calculate total training steps and warmup steps
-    num_training_steps = len(train_loader) * args.num_epochs
-    num_warmup_steps = 500  # Linearly increase from 0 to target lr in first 500 steps
-    lr_scheduler = get_linear_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=num_warmup_steps,
-        num_training_steps=num_training_steps
-    )
-    print(f"Learning rate scheduler initialized: warmup_steps={num_warmup_steps}, total_steps={num_training_steps}")
-
-    # Privacy accountant - using NumericalPrivacyAccountant (prv_accountant)
-    # This method is more accurate than RDP, especially for heterogeneous noise
-    privacy_accountant = NumericalPrivacyAccountant(delta=args.delta)
-    print("Using NumericalPrivacyAccountant (prv_accountant) for accurate heterogeneous privacy accounting")
-
-    sample_rate = args.train_batch_size / len(train_dataset)
-
-    # Initialize training loss queue (for RL Utility calculation)
-    recent_train_losses = deque(maxlen=args.rl_interval)
-
-    # Calculate initial noise multiplier based on target epsilon (if not specified)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        use_rl = not args.disable_rl
     if args.no_dp:
-        print("=" * 60)
-        print("Warning: --no_dp is enabled, NO differential privacy noise will be added!")
-        print("This is a control experiment, only for observing model performance without noise.")
-        print("=" * 60)
-        default_noise_multiplier = 0.0
-    elif args.default_noise_multiplier is None:
-        print(f"Calculating initial noise multiplier to match target epsilon={args.epsilon}...")
-        from dp_noise import get_noise_multiplier
-        computed_noise_multiplier = get_noise_multiplier(
-            eps=args.epsilon,
-            delta=args.delta,
-            batch_size=args.train_batch_size,
-            dataset_size=len(train_dataset),
-            epoch=args.num_epochs,
-            local_dp=False,
-            noise_type='aGM'
-        )
-        print(f"Calculated initial noise multiplier: {computed_noise_multiplier:.4f}")
-        default_noise_multiplier = computed_noise_multiplier
+        args.label_eps = 0.0
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+    config = AutoConfig.from_pretrained(args.model_name, num_labels=args.num_labels)
+    decoder = config.model_type in ("llama", "qwen2", "qwen3")
+    if decoder:
+        # left padding so that position -1 is the last real token; pad = eos as in the HF Llama recipes
+        tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        config.pad_token_id = tokenizer.pad_token_id
+    needs_attn = (use_rl and args.ablation_mode != "no_sana") or args.static_beta > 0
+    base = AutoModelForSequenceClassification.from_pretrained(
+        args.model_name, config=config, attn_implementation="eager" if (needs_attn or not decoder) else "sdpa")
+    if args.lora_r > 0:
+        from peft import LoraConfig, get_peft_model
+        base = get_peft_model(base, LoraConfig(
+            r=args.lora_r, lora_alpha=2 * args.lora_r, lora_dropout=0.0, modules_to_save=["score"],
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
+        base.print_trainable_parameters()
+        base = base.base_model.model  # LoRA layers are injected in place
+    model = RAPLDPClassifier(base, release=args.release,
+                             bos_token_id=tokenizer.bos_token_id if decoder else None).to(device)
+    if frozen_arm:
+        model.freeze_token_backbone()
+    post_params = model.post_noise_parameters()
+    if frozen_arm:
+        assert {id(p) for p in model.parameters() if p.requires_grad} == {id(p) for p in post_params}
+        assert not model.encoder.training and model.post_pooler.training and model.base_model.classifier.training
+
+    train_ds, test_ds = load_task(args, tokenizer)
+    val_ds = None
+    if args.holdout_frac > 0:
+        # Tuning split carved out of the training set; the dev set stays untouched for reporting
+        split = train_ds.train_test_split(test_size=args.holdout_frac, seed=args.holdout_seed)
+        train_ds, val_ds = split["train"], split["test"]
+        train_ds.set_format("torch", columns=["input_ids", "attention_mask", "label"])
+        val_ds.set_format("torch", columns=["input_ids", "attention_mask", "label"])
+    N = len(train_ds)
+    flip_rate = 0.0
+    if frozen_arm:
+        # A fixed, public row position identifies the same record at every visit;
+        # it contains no text, label or content-derived hash and is not logged.
+        noisy = private_binary_rr(train_ds.with_format(None)[:]["label"], args.label_eps)
+        train_ds = train_ds.remove_columns("label").add_column("label", noisy).add_column("record_id", list(range(N)))
+        train_ds.set_format("torch", columns=["input_ids", "attention_mask", "label", "record_id"])
+        print(f"N={N}, frozen arm={frozen_arm}, label RR eps={args.label_eps:.3f}, smoke={bool(args.debug_max_steps)}")
     else:
-        default_noise_multiplier = args.default_noise_multiplier
-        print(f"Using specified noise multiplier: {default_noise_multiplier:.4f}")
-        print(f"Warning: The specified noise multiplier may not exactly match the target epsilon={args.epsilon}")
+        if args.label_eps > 0:
+            noisy, flip_rate = randomize_labels(np.array(train_ds["label"]), args.label_eps, args.num_labels, args.seed)
+            train_ds = train_ds.remove_columns("label").add_column("label", noisy.tolist())
+            train_ds.set_format("torch", columns=["input_ids", "attention_mask", "label"])
+        print(f"N={N}, label RR eps={args.label_eps:.3f}, flipped {flip_rate * 100:.2f}% of training labels")
 
-    # Training state
-    global_step = 0
-    prev_utility = None  # Keep this variable for logging, but use EMA for reward calculation
-    utility_ema = None  # New: Exponential moving average of Utility as a more stable baseline
-    prev_eps = None
-    prev_loss = None  # Used to calculate loss change rate
-
-    # Initialize RL action variables (for non-RL steps)
-    # Modify initialization strategy: GPT-2 is extremely sensitive to noise, must be strongly locked to the last layer
-    layer_weights = torch.zeros(num_layers, device=device)
-    layer_weights[-1] = 10.0
-    layer_weights[:-1] = -10.0
-    # After Softmax: the last layer is almost 1.0, others are negligible
-
-    norm_constants = torch.ones(num_blocks, device=device) * args.default_norm_c
-    noise_multiplier = default_noise_multiplier
-    attn_influence = 0.0  # Initialize Attention influence factor to 0, gradually explore
-
-    # Evaluation result logging
-    eval_results = []
-    bleu_metric = None
-    bleu_fallback = None
-    if use_gen_bleu:
-        try:
-            import evaluate
-            bleu_metric = evaluate.load("sacrebleu")
-        except Exception as e:
-            try:
-                from sacrebleu import corpus_bleu
-                bleu_fallback = corpus_bleu
-            except Exception as e2:
-                print(f"Warning: failed to load BLEU metric: {e}; {e2}")
-
-    # Calculate total steps (for progress calculation)
+    g = torch.Generator().manual_seed(args.seed)
+    train_loader = DataLoader(train_ds, batch_size=args.train_batch_size, shuffle=True, generator=g)
+    test_loader = DataLoader(test_ds, batch_size=args.eval_batch_size, shuffle=False)
+    val_loader = DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False) if val_ds is not None else None
+    act_kw = dict(layer_prior=args.layer_prior, layer_scale=args.layer_scale, block_scale=args.block_scale,
+                  beta_max=args.beta_max, pooled_release=args.release == "pooled")
     total_steps = args.num_epochs * len(train_loader)
 
-    # Epsilon caching mechanism (optimize performance, avoid frequent calls) privacy_accountant.get_epsilon()）
-    epsilon_cache = {'step': -1, 'value': 0.0}
-    EPSILON_CACHE_INTERVAL = 20  # Update cache every 20 steps
+    # ---- privacy calibration (non-adaptive, before seeing any data) ----
+    acc_name = "rdp" if args.sigma_mode == "adaptive" else "prv"
+    t0 = time.time()
+    if args.no_dp:
+        sigma_ref = 0.0
+    elif args.replay_sigma is not None:
+        sigma_ref = args.replay_sigma  # Reuse a recorded run's multiplier, before newer ledger-grid rounding.
+    else:
+        sigma_ref = calibrate_sigma(args.epsilon, args.delta, N, args.num_epochs, args.label_eps, acc_name)
+        if args.sigma_mode == "fixed":
+            # round UP onto the ledger grid, so that the ledger (which rounds down) reports eps <= target
+            sigma_ref = (math.ceil(sigma_ref / 1e-3) + 1e-6) * 1e-3
+    if frozen_arm:
+        print(f"sigma_ref={sigma_ref:.4f} (fixed PRV calibration label={args.epsilon:g}, {time.time() - t0:.0f}s; not a run central guarantee)")
+        local_filter = LocalGDPAdmission(N, args.num_epochs, sigma_ref)
+        schedule_cost = (0.8, 1.0, 1.2) if frozen_arm == "sac_scheduled" else None
+        ledger = rdp_filter = None
+    else:
+        print(f"sigma_ref={sigma_ref:.4f} ({acc_name}, target central eps={args.epsilon}, {time.time() - t0:.0f}s)")
+        ledger = ReleaseLedger(N, args.delta, args.label_eps, sigma_grid=5e-3 if args.sigma_mode == "adaptive" else 1e-3)
+        rdp_filter = RDPFilter(1.0 / N, args.delta, args.epsilon, args.label_eps) if args.sigma_mode == "adaptive" else None
 
-    def get_epsilon_cached(current_step):
-        """Cache epsilon calculation results to avoid performance degradation"""
-        if args.no_dp:
-            return 0.0
-        # Recalculate only when step difference exceeds threshold
-        if current_step - epsilon_cache['step'] >= EPSILON_CACHE_INTERVAL:
-            epsilon_cache['value'] = privacy_accountant.get_epsilon(delta=args.delta)
-            epsilon_cache['step'] = current_step
-            print(f"[EpsilonCache] Step {current_step}: Updated cache, eps={epsilon_cache['value']:.4f}")
-        return epsilon_cache['value']
+    # ---- controller ----
+    num_layers = config.num_hidden_layers + 1
+    K = args.num_blocks
+    action_dim = num_layers + K + 1 + int(learned_sigma)
+    state_dim = 15 + K
+    static_w = torch.zeros(num_layers, device=device)
+    static_w[-1] = 1.0
+    mech = {"w": static_w, "p": torch.full((K,), 1.0 / K, device=device), "C": args.norm_c,
+            "sigma": sigma_ref, "beta": 0.0, "no_dp": args.no_dp}
+    assert config.hidden_size % K == 0, f"--num_blocks must divide hidden size {config.hidden_size}"
+    if not use_rl:
+        # Static diagnostics: uniform fusion of the last k layers and/or a fixed semantic factor
+        w_fixed = torch.zeros(num_layers, device=device)
+        w_fixed[-args.static_last_k:] = 1.0 / args.static_last_k
+        mech.update(w=w_fixed, beta=args.static_beta)
+        if args.static_block_shares is not None:
+            mech["p"] = torch.tensor(args.static_block_shares, dtype=static_w.dtype, device=device)
+    if use_rl:
+        state_enc = SharedStateEncoder(state_dim, hidden=128, embed_dim=128).to(device)
+        actor = SquashedGaussianActor(128, action_dim, hidden=args.sac_hidden).to(device)
+        nn.init.constant_(actor.log_std_head.bias, args.init_log_std)
+        critic = SACCritic(128, action_dim, hidden=args.sac_hidden).to(device)
+        critic_tgt = copy.deepcopy(critic)
+        actor_opt = optim.Adam(actor.parameters(), lr=args.actor_lr)
+        critic_opt = optim.Adam(critic.parameters(), lr=args.critic_lr)
+        buffer = ReplayBuffer(args.sac_buffer_size, 128, action_dim, device)
+        state_norm = RunningMeanStd(state_dim, device=device)
 
-    # Core training loop
-    import time
+    optimizer = optim.AdamW([q for q in model.parameters() if q.requires_grad], lr=args.learning_rate)
+    scheduler = get_linear_schedule_with_warmup(optimizer, args.warmup_steps, total_steps)
+
+    # interval statistics, all post-processing of released tensors or server-side quantities
+    interval_losses = deque(maxlen=args.rl_interval)
+    last_post_grad = 0.0
+    prev_interval_loss = None
+    utility_ema = None
+    pending = None  # (encoded_state, raw_action, spent_eps_at_decision)
+    n_transitions, n_sac_updates = 0, 0
+    rl_time = 0.0
+    decisions_f = open(out_dir / "decisions.jsonl", "w", buffering=1 if frozen_arm else -1)
+    if frozen_arm:
+        releases_f = open(out_dir / "releases.jsonl", "x", buffering=1)
+        release_totals = dict(proposed_sigma_sum=0.0, applied_sigma_sum=0.0, releases=0,
+                              applied_mu2_sum=0.0, proposed_mu2_sum=0.0, projected_batches=0)
+        train_n_correct = train_loss_sum = 0.0
+    history = []
+    stopped_early = False
+    global_step = 0
     torch.cuda.reset_peak_memory_stats()
+    t_start = time.time()
+
+    def sac_update():
+        nonlocal n_sac_updates
+        s, a, r, s2, d = buffer.sample(args.sac_batch_size)
+        with torch.no_grad():
+            a2, logp2 = actor.sample(s2)
+            q1t, q2t = critic_tgt(s2, a2)
+            y = r + args.gamma * (1 - d) * (torch.min(q1t, q2t) - args.alpha * logp2)
+        q1, q2 = critic(s, a)
+        loss_q = F.smooth_l1_loss(q1, y) + F.smooth_l1_loss(q2, y)
+        critic_opt.zero_grad()
+        loss_q.backward()
+        critic_opt.step()
+        a_pi, logp_pi = actor.sample(s)
+        q1p, q2p = critic(s, a_pi)
+        loss_pi = (args.alpha * logp_pi - torch.min(q1p, q2p)).mean()
+        actor_opt.zero_grad()
+        loss_pi.backward()
+        actor_opt.step()
+        with torch.no_grad():
+            for p_, pt in zip(critic.parameters(), critic_tgt.parameters()):
+                pt.mul_(1 - args.tau).add_(args.tau * p_)
+        n_sac_updates += 1
+        return float(loss_q.item()), float(loss_pi.item())
+
+    last_released = None
+    last_enc = None
+
+    def policy_mechanism():
+        """Deterministic policy (tanh of the mean action) for evaluation."""
+        if not use_rl or last_enc is None:
+            return dict(mech, sigma=sigma_ref) if frozen_arm else mech
+        with torch.no_grad():
+            mu, _ = actor(last_enc)
+        w_, p_, s_, b_ = parse_action_residual(torch.tanh(mu).squeeze(0), num_layers, K, sigma_ref,
+                                               adaptive_sigma=learned_sigma,
+                                               ablation_mode=args.ablation_mode, **act_kw)
+        return {"w": w_, "p": p_, "C": args.norm_c,
+                "sigma": (s_ if frozen_arm else max(s_, sigma_ref)) if learned_sigma else s_, "beta": b_}
 
     for epoch in range(args.num_epochs):
-        epoch_start_time = time.time()
-        model.train()
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{args.num_epochs}")
-
+        if ledger is not None:
+            ledger.start_epoch()
+        if frozen_arm:
+            epoch_start = time.monotonic()
+            epoch_loss_sum = epoch_correct = epoch_releases = 0
+            epoch_initial_projected = release_totals["projected_batches"]
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{args.num_epochs}", mininterval=30)
         for batch in pbar:
+            if frozen_arm and args.debug_max_steps and global_step >= args.debug_max_steps:
+                stopped_early = True
+                break
             global_step += 1
+            if args.debug_max_steps and global_step > args.debug_max_steps:
+                break
+            bsz = batch["label"].numel()
 
-            # Prepare inputs
-            input_ids = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
-            if "label" in batch:
-                labels = batch["label"].to(device)
-            elif "labels" in batch:
-                labels = batch["labels"].to(device)
-            else:
-                labels = None
-
-            # Make decisions at RL interval steps
-            if use_rl and global_step >= args.sac_start_steps and global_step % args.rl_interval == 0:
-                # Use the average training loss of recent rl_interval steps as Utility
-                if len(recent_train_losses) > 0:
-                    avg_train_loss = sum(recent_train_losses) / len(recent_train_losses)
-                    utility = -avg_train_loss  # Negative loss as utility
-                else:
-                    utility = 0.0
-
-                # Get embeddings of current batch (for state construction)
-                actual_model = get_model()
-
-                if hasattr(actual_model.base_model, 'transformer'):  # GPT-2
-                    transformer_module = actual_model.base_model.transformer
-                elif hasattr(actual_model.base_model, 'bert'):
-                    transformer_module = actual_model.base_model.bert
-                elif hasattr(actual_model.base_model, 'roberta'):
-                    transformer_module = actual_model.base_model.roberta
-                elif hasattr(actual_model.base_model, 'distilbert'):
-                    transformer_module = actual_model.base_model.distilbert
-                else:
-                    transformer_module = actual_model.base_model
-
-                with torch.no_grad():
-                    outputs = transformer_module(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        output_hidden_states=True,
-                        output_attentions=True,
-                    )
-                    hidden_states = outputs.hidden_states
-                    attentions = outputs.attentions
-                    current_embeddings = hidden_states[-1]
-
-                current_attn_entropy = compute_attention_entropy(attentions)
-                norm_stats = compute_embedding_norm_stats(current_embeddings)
-                spent_eps = get_epsilon_cached(global_step)  # Use cached version
-
-                if len(recent_train_losses) > 0:
-                    batch_loss = recent_train_losses[-1]
-                else:
-                    batch_loss = 0.0
-
-                current_grad_norm = grad_norm
-
+            # ---------------- controller decision (uses only past outputs) ----------------
+            if use_rl and global_step >= args.sac_start_steps and global_step % args.rl_interval == 0 \
+                    and last_released is not None:
+                t_rl = time.time()
+                progress = (global_step - 1) / total_steps
+                spent = local_filter.spent_fraction() if frozen_arm else (
+                    rdp_filter.spent() if rdp_filter else args.epsilon * progress)
+                spend_target = 1.0 if frozen_arm else args.epsilon
+                utility = -float(np.mean(interval_losses))
+                w_now = mech["w"].clamp_min(1e-8)
                 state = build_state_vector(
-                    embedding_norm_stats=norm_stats,
+                    embedding_norm_stats=compute_embedding_norm_stats(last_released),
                     utility=utility,
-                    spent_eps=spent_eps,
-                    batch_loss=batch_loss,
-                    num_blocks=num_blocks,
-                    target_epsilon=args.epsilon,
-                    prev_loss=prev_loss,
-                    gradient_norm=current_grad_norm,
-                    attention_entropy=current_attn_entropy,
+                    spent_eps=spent,
+                    batch_loss=interval_losses[-1],
+                    num_blocks=K,
+                    target_epsilon=spend_target,
+                    prev_loss=prev_interval_loss,
+                    gradient_norm=last_post_grad,
+                    attention_entropy=float(-(w_now * w_now.log()).sum()),
                     device=device,
                 )
-
-                state_norm.update(state.unsqueeze(0))
-                normalized_state = state_norm.normalize(state.unsqueeze(0))
-                encoded_state = encoder(normalized_state)
-
-                # SAC action sampling
-                action_raw, _ = actor.sample(encoded_state)
-                action_vec = action_raw.squeeze(0)
-
-                progress = global_step / total_steps if total_steps > 0 else 0.0
-                current_eps_ratio = spent_eps / args.epsilon if args.epsilon > 0 else 0.0
-                layer_weights, norm_constants, noise_multiplier, attn_influence = parse_action(
-                    action_vector=action_vec,
-                    num_layers=num_layers,
-                    num_blocks=num_blocks,
-                    progress=progress,
-                    eps_ratio=current_eps_ratio,
-                    min_noise_bound=default_noise_multiplier,
-                    ablation_mode=args.ablation_mode,  # Pass ablation mode
-                )
-
-                # Store current state and action (for subsequent reward calculation)
-                stored_state = encoded_state.squeeze(0).detach().cpu().numpy()
-                stored_action = action_vec.detach().cpu().numpy()
-
-            else:
-                # Use previous action (or default)
-                if global_step < args.sac_start_steps:
-                    # Warm-up: forcefully lock to the last layer to avoid GPT-2 crash
-                    layer_weights = torch.zeros(num_layers, device=device)
-                    layer_weights[-1] = 10.0
-                    layer_weights[:-1] = -10.0
-
-                    # [Key Fix] Increase Clipping Norm during Warm-up to retain more signal
-                    # But noise_multiplier MUST be kept unchanged (or larger), never reduced!
-                    # Reducing noise_multiplier previously caused an instant Epsilon explosion
-                    # default_norm_c now default is 4.0, slightly enlarged to 6.0 for Warm-up
-                    warmup_norm_c = args.default_norm_c * 1.5
-                    norm_constants = torch.ones(num_blocks, device=device) * warmup_norm_c
-
-                    # Keep default noise multiplier (usually > 0.4) to ensure smooth privacy budget consumption
-                    noise_multiplier = default_noise_multiplier
-                    attn_influence = 0.0
-                # else: Use previous parameters and continue running until next rl_interval
-
-            # ------------------------------------------------------------------
-            # Action Smoothing - enforced
-            # ------------------------------------------------------------------
-            # In the transition_steps after RL intervenes, linearly mix RL policy and Warm-up policy
-            # Ensure smooth transition from 'Last Layer Only' to 'RL Adaptive' to prevent gradient explosion
-            transition_steps = 500
-            if use_rl and global_step >= args.sac_start_steps and global_step < args.sac_start_steps + transition_steps:
-                blend_alpha = (global_step - args.sac_start_steps) / float(transition_steps)
-                # blend_alpha: 0.0 (Start) -> 1.0 (End)
-
-                # 1. Mix noise multiplier
-                # RL output noise might be large or small, smoothly transition to RL output
-                target_nm = noise_multiplier
-                noise_multiplier = blend_alpha * target_nm + (1 - blend_alpha) * default_noise_multiplier
-
-                # Warm-up policy: use only the last layer
-                safe_weights = torch.zeros(num_layers, device=device)
-                safe_weights[-1] = 10.0  # Logits before Softmax
-                safe_weights[:-1] = -10.0
-                safe_weights = F.softmax(safe_weights, dim=-1)  # [0, ..., 0, 1]
-
-                # Current layer_weights (might be RL output logits or post-softmax)
-                # Note: if layer_weights are logits, need to softmax first
-                # In parse_action, layer_weights is already softmaxed
-                # In Warm-up, layer_weights are logits (Line 872)
-                # Unified processing: ensure layer_weights is a probability distribution
-                if isinstance(layer_weights, torch.Tensor):
-                    # Simple heuristic: if sum is close to 1, consider as prob; otherwise logits
-                    if abs(layer_weights.sum().item() - 1.0) > 0.1:
-                        layer_weights = F.softmax(layer_weights, dim=-1)
-
-                layer_weights = blend_alpha * layer_weights + (1 - blend_alpha) * safe_weights
-
-                # 3. Mix normalization constants
-                safe_norms = torch.ones(num_blocks, device=device) * (args.default_norm_c * 1.5)
-                norm_constants = blend_alpha * norm_constants + (1 - blend_alpha) * safe_norms
-
-                # 4. Mix Attention Influence
-                attn_influence = blend_alpha * attn_influence
-
-            # Ensure tensors are detached from computation graph (prevent backward errors)
-            # Use detach().clone() to ensure a completely independent tensor copy
-            if isinstance(layer_weights, torch.Tensor):
-                layer_weights = layer_weights.detach().clone().requires_grad_(False)
-            else:
-                layer_weights = torch.tensor(layer_weights, device=device, requires_grad=False)
-
-            if isinstance(norm_constants, torch.Tensor):
-                norm_constants = norm_constants.detach().clone().requires_grad_(False)
-            else:
-                norm_constants = torch.tensor(norm_constants, device=device, requires_grad=False)
-
-            # Ensure tensor is on correct device and does not require gradient
-            layer_weights = layer_weights.to(device).requires_grad_(False)
-            norm_constants = norm_constants.to(device).requires_grad_(False)
-
-            outputs = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-                rl_layer_weights=layer_weights,
-                rl_norm_constants=norm_constants,
-                rl_noise_multiplier=noise_multiplier,
-                rl_attn_influence=attn_influence,  # Pass Attention influence factor
-                device=device,
-            )
-
-            # Get loss and logits
-            loss = outputs.loss
-            logits = outputs.logits
-
-            # Ensure loss is a scalar (handle DataParallel)
-            # DataParallel might return a tensor with multiple GPU losses, need to average
-            if loss is not None and isinstance(loss, torch.Tensor):
-                if loss.dim() > 0:
-                    # If loss is a vector (multiple GPU loss), take average
-                    loss = loss.mean()
-                # Ensure loss requires gradient (for backprop)
-                if not loss.requires_grad:
-                    # This shouldn't happen, but for safety, we recalculate loss
-                    # Actually, if loss doesn't need grad, computation graph is broken
-                    pass  # If loss doesn't need grad, backward() will fail, but this shouldn't happen
-
-            # Backward propagation
-            optimizer.zero_grad()
-            loss.backward()
-
-            # Gradient clipping (prevent gradient explosion)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-
-            # Calculate gradient norm (for semantic-aware sensitivity metric)
-            grad_norm = 0.0
-            for p in model.parameters():
-                if p.grad is not None:
-                    grad_norm += p.grad.data.norm(2).item() ** 2
-            grad_norm = grad_norm ** 0.5  # L2 norm
-
-            optimizer.step()
-            lr_scheduler.step()  # Update learning rate (warmup)
-
-            # Record training loss (for RL Utility calculation)
-            # Note: must be recorded before RL decision, so there is enough data
-            current_loss = loss.item()
-            recent_train_losses.append(current_loss)
-
-            # Update previous loss (for calculating loss change rate next time)
-            # Note: this update should happen after each training step
-            prev_loss = current_loss
-
-            # Update privacy accountant (only if DP enabled)
-            # Note: since sensitivity is clipped by norm constant, noise multiplier is noise_multiplier
-            # No need to multiply by norm constant again (would lead to wrong epsilon)
-            # Norm constant is already used to calc noise std during perturbation（C / noise_multiplier）
-            # Use opacus RDPAccountant (if import failed, program already exited)
-            if not args.no_dp:
-                privacy_accountant.step(noise_multiplier=noise_multiplier, sample_rate=sample_rate)
-
-            # Calculate reward and update SAC (at RL interval steps)
-            if use_rl and global_step >= args.sac_start_steps and global_step % args.rl_interval == 0:
-                # Calculate reward
-                current_utility = utility
-                current_eps = get_epsilon_cached(global_step)
-
-                # Initialize delta variable
-                delta_u = 0.0
-                delta_eps = 0.0
-
-                # Use EMA (Exponential Moving Average) as Utility baseline
-                # This significantly reduces Reward fluctuations due to Batch randomness and DP noise
-                # Smaller alpha = smoother baseline (less affected by current fluctuations)
-                ema_alpha = 0.1
-
+                state[-K:] = mech["p"] * K  # current block budget shares (public, chosen by the controller)
+                with torch.no_grad():
+                    state_norm.update(state.unsqueeze(0))
+                    enc = state_enc(state_norm.normalize(state.unsqueeze(0)))
                 if utility_ema is None:
-                    utility_ema = current_utility
-
-                if prev_eps is not None:
-                    # Calculate improvement relative to long-term average, not previous step
-                    delta_u = current_utility - utility_ema
-                    delta_eps = current_eps - prev_eps
-
-                    # Pass training progress and budget info
+                    utility_ema = utility
+                reward = None
+                if pending is not None and args.reward_mode == "utility":
+                    # Utility-only reward is also deliberately matched across all frozen SAC arms.
+                    reward = math.tanh((utility - utility_ema) / args.utility_scale)
+                    buffer.add(pending[0], pending[1], reward, enc.squeeze(0).cpu().numpy(), False)
+                    n_transitions += 1
+                elif pending is not None:
                     reward = compute_reward(
-                        delta_utility=delta_u,
-                        delta_epsilon=delta_eps,
+                        delta_utility=utility - utility_ema,
+                        delta_epsilon=spent - pending[2],
                         current_step=global_step,
                         total_steps=total_steps,
-                        target_epsilon=args.epsilon,
-                        current_epsilon=current_eps,
+                        target_epsilon=spend_target,
+                        current_epsilon=spent,
                         reward_mode=args.reward_mode,
                         max_steps=total_steps,
-                        steps_in_interval=args.rl_interval,  # Pass interval steps
+                        steps_in_interval=args.rl_interval,
                     )
-
-                    # Update EMA baseline
-                    utility_ema = ema_alpha * current_utility + (1 - ema_alpha) * utility_ema
-                else:
-                    reward = 0.0
-
-                prev_utility = current_utility
-                prev_eps = current_eps
-
-                # Log RL decision metrics to WandB
-                if args.use_wandb and WANDB_AVAILABLE:
-                    # Calculate action stats (monitor if RL is exploring/converging)
-                    lw = layer_weights.detach()
-                    lw_prob = torch.softmax(lw, dim=0)
-                    lw_entropy = float(-(lw_prob * (lw_prob + 1e-8).log()).sum().item())
-                    lw_min = float(lw.min().item())
-                    lw_max = float(lw.max().item())
-                    lw_mean = float(lw.mean().item())
-
-                    nc = norm_constants.detach()
-                    nc_mean = float(nc.mean().item())
-                    nc_std = float(nc.std().item())
-                    nc_min = float(nc.min().item())
-                    nc_max = float(nc.max().item())
-
-                    wandb.log({
-                        "RL/reward": reward,
-                        "RL/delta_utility": delta_u,
-                        "RL/delta_epsilon": delta_eps,
-                        "RL/utility": current_utility,
-                        "RL/attention_entropy": current_attn_entropy,
-                        "RL/noise_multiplier": noise_multiplier,
-                        "RL/attn_influence": attn_influence,  # Log Attention influence factor
-                        "RL/avg_norm_c": float(norm_constants.mean().item()),
-                        "RL/lw_entropy": lw_entropy,
-                        "RL/lw_min": lw_min,
-                        "RL/lw_max": lw_max,
-                        "RL/lw_mean": lw_mean,
-                        "RL/norm_c_mean": nc_mean,
-                        "RL/norm_c_std": nc_std,
-                        "RL/norm_c_min": nc_min,
-                        "RL/norm_c_max": nc_max,
-                    }, step=global_step)
-
-                # Store transition (next_state uses current state)
-                sac_buffer.add(
-                    stored_state,
-                    stored_action,
-                    reward,
-                    stored_state,  # Simplify: use same state as next_state
-                    done=False,
-                )
-
-                # SAC update
-                if sac_buffer.size >= args.sac_batch_size:
+                    buffer.add(pending[0], pending[1], reward, enc.squeeze(0).cpu().numpy(), False)
+                    n_transitions += 1
+                utility_ema = 0.1 * utility + 0.9 * utility_ema
+                losses_sac = None
+                if buffer.size >= args.sac_min_buffer:
                     for _ in range(args.sac_updates_per_interval):
-                        s_b, a_b, r_b, s2_b, d_b = sac_buffer.sample(args.sac_batch_size)
+                        losses_sac = sac_update()
+                with torch.no_grad():
+                    a_raw, _ = actor.sample(enc)
+                a_vec = a_raw.squeeze(0)
+                w, p, sigma, beta = parse_action_residual(a_vec, num_layers, K, sigma_ref,
+                                                          adaptive_sigma=learned_sigma,
+                                                          ablation_mode=args.ablation_mode, **act_kw)
+                last_enc = enc
+                # Smooth progressive blending from the static last-layer prior
+                blend = min(1.0, (global_step - args.sac_start_steps) / max(1, args.blend_steps))
+                mech = {"w": blend * w + (1 - blend) * static_w,
+                        "p": blend * p + (1 - blend) / K,
+                        "C": args.norm_c,
+                        "sigma": blend * sigma + (1 - blend) * sigma_ref,
+                        "beta": blend * beta}
+                pending = (enc.squeeze(0).cpu().numpy(), a_vec.cpu().numpy(), spent)
+                prev_interval_loss = float(np.mean(interval_losses))
+                rl_time += time.time() - t_rl
+                decisions_f.write(json.dumps({
+                    "step": global_step, "reward": reward, "utility": utility,
+                    ("local_gdp_mean_spent_fraction" if frozen_arm else "spent_eps"): spent,
+                    ("representation_policy_sigma" if frozen_arm else "sigma"): mech["sigma"], "beta": mech["beta"],
+                    "w_argmax": int(mech["w"].argmax()), "w_entropy": float(-(mech["w"].clamp_min(1e-8) * mech["w"].clamp_min(1e-8).log()).sum()),
+                    "p_max": float(mech["p"].max()), "p_min": float(mech["p"].min()),
+                    "buffer": buffer.size, "transitions": n_transitions, "sac_updates": n_sac_updates,
+                    "critic_loss": losses_sac[0] if losses_sac else None,
+                    "actor_loss": losses_sac[1] if losses_sac else None,
+                }) + "\n")
 
-                        # Critic update
-                        with torch.no_grad():
-                            a2, logp2 = actor.sample(s2_b)
-                            q1_t, q2_t = critic_target(s2_b, a2)
-                            q_targ = torch.min(q1_t, q2_t) - args.alpha * logp2
-                            y = r_b + args.gamma * (1 - d_b) * q_targ
+            # ---------------- budget check BEFORE release ----------------
+            if rdp_filter is not None and not rdp_filter.admit(mech["sigma"], bsz):
+                print(f"\nBudget exhausted before step {global_step}; no further release.")
+                stopped_early = True
+                break
 
-                        q1_c, q2_c = critic(s_b, a_b)
-                        loss_q = F.smooth_l1_loss(q1_c, y) + F.smooth_l1_loss(q2_c, y)
-                        critic_opt.zero_grad()
-                        loss_q.backward()
-                        critic_opt.step()
-
-                        # Actor update
-                        a_pi, logp_pi = actor.sample(s_b)
-                        q1_pi, q2_pi = critic(s_b, a_pi)
-                        q_pi = torch.min(q1_pi, q2_pi)
-                        loss_pi = (args.alpha * logp_pi - q_pi).mean()
-                        actor_opt.zero_grad()
-                        loss_pi.backward()
-                        actor_opt.step()
-
-                        # Soft-update target critic
-                        for p, p_t in zip(critic.parameters(), critic_target.parameters()):
-                            p_t.data.mul_(1 - args.tau)
-                            p_t.data.add_(args.tau * p.data)
-
-                        # Log RL training metrics to WandB
-                        if args.use_wandb and WANDB_AVAILABLE:
-                            wandb.log({
-                                "RL/actor_loss": loss_pi.item(),
-                                "RL/critic_loss": loss_q.item(),
-                                "RL/q_value": q_pi.mean().item(),
-                            }, step=global_step)
-
-            # Update progress bar
-            if args.no_dp:
-                current_eps = 0.0
-                eps_remaining = 0.0
-                eps_ratio = 0.0
+            if frozen_arm:
+                proposed_sigma = sigma_ref / math.sqrt(schedule_cost[epoch]) if schedule_cost else mech["sigma"]
+                applied_sigma = local_filter.admit(batch["record_id"].tolist(), proposed_sigma)
+                batch_mech = dict(mech, sigma=applied_sigma, standard_normal_like=private_gaussian)
             else:
-                current_eps = get_epsilon_cached(global_step)
-            eps_remaining = max(0.0, args.epsilon - current_eps)
-            eps_ratio = current_eps / args.epsilon if args.epsilon > 0 else 0.0
+                batch_mech = mech
+            input_ids = batch["input_ids"].to(device)
+            attn_mask = batch["attention_mask"].to(device)
+            labels = batch["label"].to(device)
+            need_attn = mech["beta"] > 0.01
+            logits, released = model(input_ids, attn_mask, batch_mech, need_attn)
+            if ledger is not None and not args.no_dp:
+                ledger.record(mech["sigma"], bsz)
+            loss = F.cross_entropy(logits, labels)
 
-            # Check if target epsilon exceeded (stop only when target reached)
-            warn_ratio = 0.99
-            if current_eps >= args.epsilon * warn_ratio:
-                print(f"\nWarning: Consumed {current_eps:.4f}/{args.epsilon:.4f} epsilon ({eps_ratio * 100:.1f}%)")
-                if current_eps >= args.epsilon:
-                    print(f"Target epsilon reached, stopping training early")
-                    break
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            last_post_grad = float(torch.sqrt(sum((q.grad.detach() ** 2).sum() for q in post_params if q.grad is not None)))
+            optimizer.step()
+            scheduler.step()
 
-            pbar.set_postfix({
-                'loss': f"{loss.item():.4f}",
-                'eps': f"{current_eps:.3f}/{args.epsilon:.3f}",
-                'eps%': f"{eps_ratio * 100:.1f}%",
+            interval_losses.append(float(loss.item()))
+            last_released = released.detach()
+            if frozen_arm:
+                applied_cost, proposed_cost = (2 / applied_sigma)**2, (2 / proposed_sigma)**2
+                projected = applied_sigma > proposed_sigma
+                release_totals["applied_sigma_sum"] += applied_sigma * bsz
+                release_totals["proposed_sigma_sum"] += proposed_sigma * bsz
+                release_totals["applied_mu2_sum"] += applied_cost * bsz
+                release_totals["proposed_mu2_sum"] += proposed_cost * bsz
+                release_totals["projected_batches"] += projected
+                release_totals["releases"] += bsz
+                epoch_releases += bsz
+                epoch_loss_sum += interval_losses[-1] * bsz
+                epoch_correct += (logits.detach().argmax(-1) == labels).sum().item()
+                releases_f.write(json.dumps({
+                    "epoch": epoch + 1, "step": global_step, "released": bsz,
+                    "proposed_sigma": proposed_sigma, "applied_sigma": applied_sigma, "projected": projected,
+                    "applied_mu2_per_record": applied_cost, "proposed_mu2_per_record": proposed_cost,
+                    "local_gdp_mean_spent_fraction": local_filter.spent_fraction(), "beta": mech["beta"],
+                    "loss_rr": interval_losses[-1], "transitions": n_transitions, "sac_updates": n_sac_updates,
+                    "elapsed_s": time.time() - t_start,
+                }, allow_nan=False) + "\n")
+            if global_step % 200 == 0:
+                pbar.set_postfix(loss=f"{np.mean(interval_losses):.4f}", sigma=f"{batch_mech['sigma']:.3f}",
+                                 beta=f"{mech['beta']:.2f}", trans=n_transitions, upd=n_sac_updates)
+
+        eval_mech = policy_mechanism()
+        if frozen_arm:
+            train_n_correct += epoch_correct
+            train_loss_sum += epoch_loss_sum
+            epoch_train_time = time.monotonic() - epoch_start
+            # The public dev split never feeds the controller or the optimizer. Keep
+            # each learned representation, but use common sigma_ref for all arms.
+            eval_matched = dict(eval_mech, sigma=sigma_ref, standard_normal_like=private_gaussian)
+            eval_start = time.monotonic()
+            acc_matched = evaluate(model, test_loader, eval_matched, device, eval_matched["beta"] > 0.01)
+            history.append({
+                "epoch": epoch + 1, "step": global_step, "released_embeddings_epoch": epoch_releases,
+                "released_embeddings_cumulative": release_totals["releases"],
+                "projected_batches_epoch": release_totals["projected_batches"] - epoch_initial_projected,
+                "local_gdp_mean_spent_fraction": local_filter.spent_fraction(),
+                "train_loss_rr": epoch_loss_sum / epoch_releases,
+                "train_acc_rr": epoch_correct / epoch_releases,
+                "acc_dev_matched_sigma_ref": acc_matched,
+                "matched_eval_sigma": sigma_ref,
+                "eval_representation": {"w_argmax": int(eval_mech["w"].argmax()),
+                                        "w_last": float(eval_mech["w"][-1]),
+                                        "p_max": float(eval_mech["p"].max()), "beta": eval_mech["beta"]},
+                "epoch_train_time_s": epoch_train_time, "epoch_eval_time_s": time.monotonic() - eval_start,
+                "elapsed_s": time.time() - t_start, "transitions": n_transitions, "sac_updates": n_sac_updates,
             })
+            print(json.dumps(history[-1], allow_nan=False))
+            if stopped_early:
+                break
+            continue
+        acc_noisy = evaluate(model, test_loader, eval_mech, device, eval_mech["beta"] > 0.01, add_noise=True)
+        acc_clean = evaluate(model, test_loader, eval_mech, device, eval_mech["beta"] > 0.01, add_noise=False)
+        acc_last = evaluate(model, test_loader, mech, device, mech["beta"] > 0.01, add_noise=True) if use_rl else acc_noisy
+        acc_val = evaluate(model, val_loader, eval_mech, device, eval_mech["beta"] > 0.01) if val_loader else None
+        rec = {"epoch": epoch + 1, "step": global_step, "acc_noisy_inference": acc_noisy, "acc_val_noisy": acc_val,
+               "acc_clean_inference": acc_clean, "acc_noisy_last_sampled_mech": acc_last,
+               "eval_mech": {"w_argmax": int(eval_mech["w"].argmax()), "w_last": float(eval_mech["w"][-1]),
+                             "p_max": float(eval_mech["p"].max()), "beta": eval_mech["beta"]},
+               "elapsed_s": time.time() - t_start,
+               "transitions": n_transitions, "sac_updates": n_sac_updates}
+        history.append(rec)
+        print(json.dumps(rec))
+        if stopped_early:
+            break
 
-            # Log training metrics to WandB
-            if args.use_wandb and WANDB_AVAILABLE:
-                # Get current learning rate
-                current_lr = lr_scheduler.get_last_lr()[0] if lr_scheduler else args.learning_rate
-                wandb.log({
-                    "train/loss": loss.item(),
-                    "train/learning_rate": current_lr,
-                    "train/epsilon": current_eps,
-                    "train/epsilon_ratio": eps_ratio,
-                    "train/epsilon_remaining": eps_remaining,
-                }, step=global_step)
-
-        # Evaluate at the end of each epoch
-        epoch_end_time = time.time()
-        epoch_duration = epoch_end_time - epoch_start_time
-        peak_memory_mb = torch.cuda.max_memory_allocated() / (1024 * 1024)
-
-        print(f"\n{'=' * 60}")
-        print(f"Epoch {epoch + 1}/{args.num_epochs} Performance metrics:")
-        print(f"  Duration (Time): {epoch_duration:.2f} s")
-        print(f"  Peak Memory: {peak_memory_mb:.2f} MB")
-        print(f"{'=' * 60}")
-
-        print(f"\n{'=' * 60}")
-        print(f"Epoch {epoch + 1}/{args.num_epochs} Evaluation results:")
-        model.eval()
-        eval_losses = []
-        eval_preds = []
-        eval_labels_list = []
-        bleu_predictions = []
-        bleu_references = []
-        gen_samples_printed = 0
-
-        with torch.no_grad():
-            for eval_batch in tqdm(eval_loader, desc="Evaluating"):
-                eval_input_ids = eval_batch["input_ids"].to(device)
-                eval_attention_mask = eval_batch["attention_mask"].to(device)
-                if "label" in eval_batch:
-                    eval_labels = eval_batch["label"].to(device)
-                elif "labels" in eval_batch:
-                    eval_labels = eval_batch["labels"].to(device)
-                else:
-                    eval_labels = None
-
-                # Evaluate using current RL policy
-                outputs = model(
-                    input_ids=eval_input_ids,
-                    attention_mask=eval_attention_mask,
-                    labels=eval_labels,
-                    rl_layer_weights=layer_weights.detach().clone().requires_grad_(False).to(device),
-                    rl_norm_constants=norm_constants.detach().clone().requires_grad_(False).to(device),
-                    rl_noise_multiplier=noise_multiplier,
-                    rl_attn_influence=attn_influence,  # Pass Attention influence factor
-                    device=device,
-                )
-
-                loss = outputs.loss
-                logits = outputs.logits
-
-                # Ensure loss is a scalar (handle DataParallel)
-                # DataParallel might return a tensor with multiple GPU losses, need to average
-                if loss is not None and isinstance(loss, torch.Tensor):
-                    if loss.dim() > 0:
-                        # If loss is a vector (multiple GPU loss), take average
-                        loss = loss.mean()
-
-                eval_losses.append(loss.item())
-
-                # For classification tasks, calculate accuracy
-                if eval_labels is not None and logits is not None:
-                    predictions = torch.argmax(logits, dim=-1)
-                    eval_preds.extend(predictions.cpu().numpy())
-                eval_labels_list.extend(eval_labels.cpu().numpy())
-                if use_gen_bleu and bleu_metric is not None:
-                    if "prompt_input_ids" in eval_batch and "target_input_ids" in eval_batch:
-                        prompt_input_ids = eval_batch["prompt_input_ids"].to(device)
-                        prompt_attention_mask = eval_batch["prompt_attention_mask"].to(device)
-                        target_input_ids = eval_batch["target_input_ids"].to(device)
-
-                        # Truncate to max prompt length in current batch, reduce invalid padding
-                        prompt_lengths = prompt_attention_mask.sum(dim=1)
-                        prompt_lengths_cpu = prompt_lengths.tolist()
-                        max_prompt_len = int(prompt_lengths.max().item())
-                        prompt_input_ids = prompt_input_ids[:, :max_prompt_len]
-                        prompt_attention_mask = prompt_attention_mask[:, :max_prompt_len]
-
-                        # Greedy decoding (true generative BLEU)
-                        gen_input_ids = prompt_input_ids
-                        gen_attention_mask = prompt_attention_mask
-                        finished = torch.zeros(gen_input_ids.size(0), dtype=torch.bool, device=device)
-
-                        for step_idx in range(args.gen_max_new_tokens):
-                            gen_outputs = model(
-                                input_ids=gen_input_ids,
-                                attention_mask=gen_attention_mask,
-                                labels=None,
-                                rl_layer_weights=layer_weights.detach().clone().requires_grad_(False).to(device),
-                                rl_norm_constants=norm_constants.detach().clone().requires_grad_(False).to(device),
-                                rl_noise_multiplier=noise_multiplier,
-                                rl_attn_influence=attn_influence,
-                                device=device,
-                            )
-                            next_token = torch.argmax(gen_outputs.logits[:, -1, :], dim=-1)
-                            if step_idx + 1 < args.gen_min_new_tokens:
-                                next_token = torch.where(
-                                    next_token == tokenizer.eos_token_id,
-                                    torch.full_like(next_token, tokenizer.pad_token_id),
-                                    next_token,
-                                )
-                            next_token = torch.where(
-                                finished, torch.full_like(next_token, tokenizer.eos_token_id), next_token
-                            )
-
-                            gen_input_ids = torch.cat([gen_input_ids, next_token.unsqueeze(1)], dim=1)
-                            gen_attention_mask = torch.cat(
-                                [gen_attention_mask, torch.ones_like(next_token).unsqueeze(1)], dim=1
-                            )
-
-                            finished = finished | (next_token == tokenizer.eos_token_id)
-                            if finished.all():
-                                break
-
-                        generated_texts = []
-                        for i in range(gen_input_ids.size(0)):
-                            prompt_len = int(prompt_lengths_cpu[i])
-                            gen_ids = gen_input_ids[i, prompt_len:]
-                            generated_texts.append(
-                                tokenizer.decode(gen_ids, skip_special_tokens=True)
-                            )
-                        bleu_predictions.extend(generated_texts)
-                        decoded_refs = tokenizer.batch_decode(target_input_ids, skip_special_tokens=True)
-                        bleu_references.extend(decoded_refs)
-
-                        if args.gen_log_samples > 0 and gen_samples_printed < args.gen_log_samples:
-                            decoded_prompts = tokenizer.batch_decode(
-                                prompt_input_ids, skip_special_tokens=True
-                            )
-                            for p, g, r in zip(decoded_prompts, generated_texts, decoded_refs):
-                                if gen_samples_printed >= args.gen_log_samples:
-                                    break
-                                print("\n[GenSample]")
-                                print(f"PROMPT: {p}")
-                                print(f"GEN: {g}")
-                                print(f"REF: {r}")
-                                gen_samples_printed += 1
-
-        # Calculate evaluation metrics
-        eval_loss = np.mean(eval_losses)
-        eval_accuracy = None
-        bleu_score = None
-
-        # Calculate accuracy (classification tasks)
-        if eval_preds and eval_labels_list:
-            eval_preds_arr = np.array(eval_preds)
-            eval_labels_arr = np.array(eval_labels_list)
-            eval_accuracy = (eval_preds_arr == eval_labels_arr).mean()
-
-        # Calculate BLEU (generation tasks)
-        if use_gen_bleu and bleu_metric is not None and bleu_predictions and bleu_references:
-            bleu_score = bleu_metric.compute(
-                predictions=bleu_predictions,
-                references=[[ref] for ref in bleu_references],
-            )["score"]
-        elif use_gen_bleu and bleu_fallback is not None and bleu_predictions and bleu_references:
-            bleu_score = bleu_fallback(bleu_predictions, [bleu_references]).score
-
-        current_eps = 0.0 if args.no_dp else privacy_accountant.get_epsilon(delta=args.delta)
-
-        # Print evaluation results
-        print(f"  Eval Loss: {eval_loss:.4f}")
-        if eval_accuracy is not None:
-            print(f"  Accuracy: {eval_accuracy:.4f} ({eval_accuracy * 100:.2f}%)")
-        if bleu_score is not None:
-            print(f"  BLEU: {bleu_score:.4f}")
-        print(f"  Privacy Budget (Epsilon): {current_eps:.4f}")
-        print(f"{'=' * 60}\n")
-
-        # Log evaluation metrics to WandB
-        if args.use_wandb and WANDB_AVAILABLE:
-            log_dict = {
-                "eval/loss": eval_loss,
-                "eval/epsilon": current_eps,
-                "epoch": epoch + 1,
-            }
-            if eval_accuracy is not None:
-                log_dict["eval/accuracy"] = eval_accuracy
-            if bleu_score is not None:
-                log_dict["eval/bleu"] = bleu_score
-            wandb.log(log_dict, step=global_step)
-
-        # Save evaluation results
-        result_entry = {
-            'epoch': epoch + 1,
-            'eval_loss': eval_loss,
-            'epsilon': current_eps,
+    decisions_f.close()
+    if frozen_arm:
+        releases_f.close()
+        n = release_totals["releases"]
+        report = local_filter.report()
+        assert report["total_releases"] == n and report["admitted_batches"] == global_step
+        assert math.isclose(report["sum_spend_mu2"], release_totals["applied_mu2_sum"], rel_tol=1e-9)
+        assert report["projected_batches"] == release_totals["projected_batches"]
+        if not stopped_early:
+            assert n == N * args.num_epochs and global_step == total_steps
+        args_log = vars(args).copy()
+        args_log.pop("epsilon")
+        args_log.pop("sigma_mode")
+        final_policy = policy_mechanism()
+        summary = {
+            "args": args_log, "nonformal_smoke": bool(args.debug_max_steps), "N": N,
+            "steps_run": global_step, "total_steps_planned": total_steps, "stopped_early": stopped_early,
+            "calibration": {"method": "fixed_PRV_legacy_reference_only", "reference_epsilon_label": args.epsilon,
+                            "sigma_ref": sigma_ref, "run_central_epsilon_claim": False},
+            "local_representation_gdp": {**report, "mean_spent_fraction": local_filter.spent_fraction(),
+                                         "guaranteed_mu_cap": math.sqrt(report["budget_mu2"])},
+            "local_label_rr": {"epsilon": args.label_eps, "applications_per_record": 1},
+            "relative_cost_schedule": schedule_cost,
+            "mean_proposed_sigma": release_totals["proposed_sigma_sum"] / n,
+            "mean_applied_sigma": release_totals["applied_sigma_sum"] / n,
+            "sum_proposed_mu2": release_totals["proposed_mu2_sum"],
+            "released_embeddings": n,
+            "post_noise_trainable_parameter_names": [name for name, q in model.named_parameters() if q.requires_grad],
+            "post_noise_trainable_parameter_count": sum(q.numel() for q in post_params),
+            "backbone_eval_during_training": not model.encoder.training,
+            "privacy_randomness": "label OS SystemRandom; representation system OpenSSL RAND_bytes and finite-precision Box-Muller; not hardened",
+            "rl": {"transitions": n_transitions, "sac_updates": n_sac_updates, "controller_time_s": rl_time,
+                   "trained_from_scratch": use_rl},
+            "final_matched_eval_mechanism": {**{k: v.tolist() if torch.is_tensor(v) else v for k, v in final_policy.items()},
+                                             "sigma": sigma_ref},
+            "history": history, "final_acc_dev_matched_sigma_ref": history[-1]["acc_dev_matched_sigma_ref"],
+            "train_loss_rr_all": train_loss_sum / n, "train_acc_rr_all": train_n_correct / n,
+            "wall_time_s": time.time() - t_start,
+            "peak_mem_mb": torch.cuda.max_memory_allocated() / 2 ** 20,
         }
-        if eval_accuracy is not None:
-            result_entry['accuracy'] = eval_accuracy
-        if bleu_score is not None:
-            result_entry['bleu'] = bleu_score
-        eval_results.append(result_entry)
-
-        # Save RL policy snapshot after each epoch (for analysis)
-        if use_rl:
-            output_dir = Path(args.output_dir)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            epoch_rl_stats = {
-                "epoch": epoch + 1,
-                "layer_weights": layer_weights.detach().cpu().tolist(),
-                "norm_constants": norm_constants.detach().cpu().tolist(),
-                "noise_multiplier": float(noise_multiplier),
-                "attn_influence": float(attn_influence),
-                "eval_loss": eval_loss,
-                "epsilon": current_eps,
-            }
-            if eval_accuracy is not None:
-                epoch_rl_stats["accuracy"] = eval_accuracy
-            if bleu_score is not None:
-                epoch_rl_stats["bleu"] = bleu_score
-
-            # Save as epoch-specific file
-            epoch_stats_file = output_dir / f"rl_policy_stats_epoch{epoch + 1}.json"
-            with open(epoch_stats_file, 'w', encoding='utf-8') as f:
-                json.dump(epoch_rl_stats, f, indent=2)
-            print(f"  RL policy snapshot saved: {epoch_stats_file}")
-
-        model.train()
-
-    # Save model
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    # Use get_model() to ensure correct saving with DataParallel
-    actual_model = get_model()
-    actual_model.base_model.save_pretrained(output_dir)
-    tokenizer.save_pretrained(output_dir)
-
-    # Save RL policy stats (for ablation analysis)
-    if use_rl:
-        rl_stats = {
-            "layer_weights": layer_weights.detach().cpu().tolist(),
-            "norm_constants": norm_constants.detach().cpu().tolist(),
-            "noise_multiplier": float(noise_multiplier),
-            "attn_influence": float(attn_influence)
-        }
-        with open(output_dir / "rl_policy_stats.json", 'w', encoding='utf-8') as f:
-            json.dump(rl_stats, f, indent=2)
-        print(f"RL policy stats saved to: {output_dir / 'rl_policy_stats.json'}")
-
-    # Save RL policy
-    if use_rl:
-        torch.save({
-            'actor': actor.state_dict(),
-            'critic': critic.state_dict(),
-            'critic_target': critic_target.state_dict(),
-            'encoder': encoder.state_dict(),
-            'state_norm': {
-                'mean': state_norm.mean.cpu(),
-                'var': state_norm.var.cpu(),
-                'count': state_norm.count,
-            },
-        }, output_dir / "rl_policy.pt")
-
-    eval_results_file = output_dir / "eval_results.json"
-    with open(eval_results_file, 'w', encoding='utf-8') as f:
-        json.dump(eval_results, f, indent=2, ensure_ascii=False)
-
-    print(f"\n{'=' * 60}")
-    print("Training complete! Evaluation result summary:")
-    print(f"{'=' * 60}")
-    for result in eval_results:
-        summary = f"Epoch {result['epoch']}: Loss={result['eval_loss']:.4f}"
-        if 'accuracy' in result:
-            summary += f", Accuracy={result['accuracy']:.4f} ({result['accuracy'] * 100:.2f}%)"
-        if 'bleu' in result:
-            summary += f", BLEU={result['bleu']:.4f}"
-        summary += f", Epsilon={result['epsilon']:.4f}"
-        print(summary)
-    print(f"{'=' * 60}")
-    print(f"Model saved to: {output_dir}")
-    print(f"Evaluation results saved to: {eval_results_file}")
-
-    # End WandB run
-    if args.use_wandb and WANDB_AVAILABLE:
-        wandb.finish()
-        print("WandB run completed")
+        if args.save_model:
+            torch.save({name: p.detach().cpu() for name, p in model.named_parameters() if p.requires_grad},
+                       out_dir / "post_noise_model.pt")
+        with open(out_dir / "summary.json", "x") as f:
+            json.dump(summary, f, indent=2, allow_nan=False)
+        print(json.dumps({k: v for k, v in summary.items() if k not in ("args", "history")}, indent=2, allow_nan=False))
+        return
+    eps_c_est, eps_c_up = ledger.central_eps() if not args.no_dp else (float("inf"), float("inf"))
+    summary = {
+        "args": vars(args),
+        "N": N, "total_steps_planned": total_steps, "steps_run": global_step, "stopped_early": stopped_early,
+        "sigma_ref": sigma_ref, "sigma_accountant": acc_name,
+        "label_flip_rate": flip_rate,
+        "eps_central_prv_estimate": eps_c_est, "eps_central_prv_upper": eps_c_up,
+        "eps_central_rdp_filter": rdp_filter.spent() if rdp_filter else None,
+        "delta": args.delta,
+        **(ledger.local_report() if not args.no_dp else {}),
+        "released_embeddings": ledger.released(),
+        "rl": {"transitions": n_transitions, "sac_updates": n_sac_updates, "B_min": args.sac_min_buffer,
+               "interval": args.rl_interval, "start_step": args.sac_start_steps,
+               "controller_time_s": rl_time, "trained_from_scratch": True} if use_rl else None,
+        "final_mechanism": {k_: (v_.tolist() if torch.is_tensor(v_) else v_) for k_, v_ in policy_mechanism().items()},
+        "history": history,
+        "final_acc_noisy_inference": history[-1]["acc_noisy_inference"] if history else None,
+        "final_acc_val_noisy": history[-1]["acc_val_noisy"] if history else None,
+        "wall_time_s": time.time() - t_start,
+        "peak_mem_mb": torch.cuda.max_memory_allocated() / 2 ** 20 if torch.cuda.is_available() else None,
+    }
+    with open(out_dir / "summary.json", "w") as f:
+        json.dump(summary, f, indent=2)
+    if args.save_model:
+        # for the attack evaluation; the evaluation mechanism is stored in summary["final_mechanism"]
+        # with LoRA only the trainable tensors (adapters + score) are stored
+        keep = {n for n, q in model.named_parameters() if q.requires_grad} if args.lora_r > 0 else None
+        torch.save({k_: v_ for k_, v_ in model.state_dict().items() if keep is None or k_ in keep},
+                   out_dir / "model.pt")
+    print(json.dumps({k: v for k, v in summary.items() if k not in ("args", "history")}, indent=2))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="RAP-LDP Training")
-
-    # Model and Data
-    parser.add_argument("--model_name", type=str, default="bert-base-uncased")
-    parser.add_argument("--task_name", type=str, default="sst2")
-    parser.add_argument("--num_labels", type=int, default=2)
-    parser.add_argument("--max_seq_length", type=int, default=128)
-
-    # Training Parameters
-    parser.add_argument("--num_epochs", type=int, default=3)
-    parser.add_argument("--train_batch_size", type=int, default=32)
-    parser.add_argument("--eval_batch_size", type=int, default=32)
-    parser.add_argument("--learning_rate", type=float, default=2e-5)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ablation_mode", type=str, default="none", choices=["none", "no_alf", "no_sana"],
-                        help="Ablation mode: none=full method, no_alf=disable Adaptive Layer Fusion, no_sana=disable Semantics-Aware Noise Allocation")
-
-    # RL Parameters
-    parser.add_argument("--num_blocks", type=int, default=12, help="Number of embedding blocks")
-    parser.add_argument("--rl_interval", type=int, default=50, help="RL decision interval (steps)")
-    parser.add_argument("--sac_start_steps", type=int, default=100, help="Steps before starting SAC training")
-    parser.add_argument("--sac_buffer_size", type=int, default=10000)
-    parser.add_argument("--sac_batch_size", type=int, default=32)
-    parser.add_argument("--sac_updates_per_interval", type=int, default=2)
-    parser.add_argument("--actor_lr", type=float, default=2e-4)
-    parser.add_argument("--critic_lr", type=float, default=1e-4)
-    parser.add_argument("--alpha", type=float, default=0.2, help="SAC temperature parameter")
-    parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
-    parser.add_argument("--tau", type=float, default=0.01, help="Soft update rate")
-    parser.add_argument(
-        "--reward_mode",
-        type=str,
-        default="log_ratio_asym",
-        choices=["log_ratio_asym", "budget_pace_log", "epsilon_guard", "soft_tanh"],
-        help="Reward function mode"
-    )
-    parser.add_argument(
-        "--disable_rl",
-        action="store_true",
-        help="Disable RL, use fixed noise/uniform layer weights as baseline"
-    )
-    parser.add_argument(
-        "--no_dp",
-        action="store_true",
-        help="Completely disable differential privacy (no noise added, for control experiment)"
-    )
-
-    # Privacy Parameters
-    parser.add_argument("--epsilon", type=float, default=12.0, help="Target privacy budget (ε)")
-    parser.add_argument("--delta", type=float, default=1e-5, help="Privacy parameter (δ)")
-    parser.add_argument("--default_norm_c", type=float, default=4.0, help="Default clipping norm constant")
-    parser.add_argument("--default_noise_multiplier", type=float, default=None,
-                        help="Default noise multiplier (if None, automatically calculated based on epsilon)")
-
-    # Others
-    parser.add_argument("--output_dir", type=str, default="./rap_ldp_output")
-    parser.add_argument("--eval_batches_for_state", type=int, default=10, help="Number of eval batches used for state construction")
-    parser.add_argument("--gpu_ids", type=str, default=None,
-                        help="Specify GPU IDs to use, separated by commas, e.g., '0,1,2'. Achieved by setting CUDA_VISIBLE_DEVICES.")
-    parser.add_argument("--use_data_parallel", action="store_true",
-                        help="Use DataParallel for multi-GPU training")
-    parser.add_argument("--disable_gen_bleu", action="store_true",
-                        help="Disable generative BLEU (only e2e_nlg/dart)")
-    parser.add_argument("--gen_max_new_tokens", type=int, default=64,
-                        help="Maximum generation length for generative BLEU")
-    parser.add_argument("--gen_min_new_tokens", type=int, default=5,
-                        help="Minimum generation length for generative BLEU")
-    parser.add_argument("--gen_log_samples", type=int, default=0,
-                        help="Number of samples to print when generating BLEU (0 means no printing)")
-
-    # WandB Parameters
-    parser.add_argument("--use_wandb", action="store_true", help="Use Weights & Biases for experiment tracking")
-    parser.add_argument("--wandb_project", type=str, default="RAP-LDP", help="WandB project name")
-    parser.add_argument("--wandb_run_name", type=str, default=None, help="WandB run name (if None, automatically generated)")
-    parser.add_argument("--wandb_entity", type=str, default=None, help="WandB entity/team name")
-
-    args = parser.parse_args()
-    train_rl_dp_forward(args)
+    ap = argparse.ArgumentParser(description="RAP-LDP: Reinforcement Adaptive Perturbation for LDP in PLMs")
+    ap.add_argument("--model_name", default="bert-base-uncased")
+    ap.add_argument("--task_name", default="sst2", choices=list(TASK_KEYS))
+    ap.add_argument("--num_labels", type=int, default=2)
+    ap.add_argument("--max_seq_length", type=int, default=128)
+    ap.add_argument("--num_epochs", type=int, default=3)
+    ap.add_argument("--train_batch_size", type=int, default=32)
+    ap.add_argument("--eval_batch_size", type=int, default=128)
+    ap.add_argument("--learning_rate", type=float, default=2e-5)
+    ap.add_argument("--warmup_steps", type=int, default=500)
+    ap.add_argument("--seed", type=int, default=42)
+    # privacy
+    ap.add_argument("--epsilon", type=float, default=1.0, help="target central epsilon (DP-Forward convention)")
+    ap.add_argument("--delta", type=float, default=1e-5)
+    ap.add_argument("--label_eps", type=float, default=math.log(9), help="RR on labels; ln 9 = keep prob 0.9 (DP-Forward)")
+    ap.add_argument("--norm_c", type=float, default=1.0, help="total clipping norm C of the released tensor")
+    ap.add_argument("--sigma_mode", default="fixed", choices=["fixed", "adaptive"])
+    ap.add_argument("--frozen_local", choices=["static_fixed", "sac_fixed", "sac_scheduled", "sac_learned"],
+                    help="Opt in to the BERT/SST-2 token-release experiment with a per-record local GDP filter")
+    ap.add_argument("--release", default="tokens", choices=["tokens", "pooled"],
+                    help="tokens: perturb the fused n x d matrix; pooled: perturb the pooled vector (DP-Forward output)")
+    # controller
+    ap.add_argument("--disable_rl", action="store_true", help="static mechanism: last layer, uniform blocks, beta=0")
+    ap.add_argument("--ablation_mode", default="none", choices=["none", "no_alf", "no_sana"])
+    ap.add_argument("--static_last_k", type=int, default=1, help="with --disable_rl: fuse the last k layers uniformly")
+    ap.add_argument("--static_beta", type=float, default=0.0, help="with --disable_rl: fixed semantic factor")
+    ap.add_argument("--static_block_shares", type=float, nargs="+", help="with --disable_rl: fixed block shares summing to 1")
+    ap.add_argument("--replay_sigma", type=float, help="fixed multiplier from a recorded run; bypasses recalibration for matched utility comparisons")
+    ap.add_argument("--num_blocks", type=int, default=12)
+    ap.add_argument("--rl_interval", type=int, default=10)
+    ap.add_argument("--sac_start_steps", type=int, default=200)
+    ap.add_argument("--blend_steps", type=int, default=500)
+    ap.add_argument("--sac_min_buffer", type=int, default=32, help="B_min")
+    ap.add_argument("--sac_buffer_size", type=int, default=10000)
+    ap.add_argument("--sac_batch_size", type=int, default=32)
+    ap.add_argument("--sac_updates_per_interval", type=int, default=2)
+    ap.add_argument("--sac_hidden", type=int, default=256)
+    ap.add_argument("--actor_lr", type=float, default=3e-4)
+    ap.add_argument("--critic_lr", type=float, default=3e-4)
+    ap.add_argument("--alpha", type=float, default=0.2)
+    ap.add_argument("--gamma", type=float, default=0.99)
+    ap.add_argument("--tau", type=float, default=0.005)
+    ap.add_argument("--reward_mode", default="utility",
+                    choices=["utility", "log_ratio_asym", "budget_pace_log", "epsilon_guard", "soft_tanh"])
+    ap.add_argument("--utility_scale", type=float, default=0.02, help="reward = tanh(delta_utility / scale)")
+    ap.add_argument("--init_log_std", type=float, default=-1.0)
+    ap.add_argument("--layer_prior", type=float, default=5.0, help="logit bonus of the last layer at a = 0")
+    ap.add_argument("--layer_scale", type=float, default=3.0)
+    ap.add_argument("--block_scale", type=float, default=2.0)
+    ap.add_argument("--beta_max", type=float, default=1.5)
+    ap.add_argument("--holdout_frac", type=float, default=0.0, help="tuning split taken from the training set")
+    ap.add_argument("--holdout_seed", type=int, default=1234)
+    ap.add_argument("--no_dp", action="store_true", help="non-private reference: no clipping, no noise, no label RR")
+    ap.add_argument("--lora_r", type=int, default=0, help="> 0: LoRA on all linear layers (decoder-only backbones)")
+    ap.add_argument("--output_dir", required=True)
+    ap.add_argument("--debug_max_steps", type=int, default=0, help="smoke tests only")
+    ap.add_argument("--save_model", action="store_true", help="save weights for the attack evaluation")
+    train(ap.parse_args())

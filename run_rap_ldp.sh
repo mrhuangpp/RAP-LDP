@@ -1,36 +1,40 @@
 #!/bin/bash
+set -euo pipefail
 
+# Default benchmark configuration for RAP-LDP (BERT-base on SST-2, reference tier eps=1.0)
+MODEL_NAME=${MODEL_NAME:-bert-base-uncased}
+TASK_NAME=${TASK_NAME:-sst2}
+EPSILON=${EPSILON:-1.0}
+SEED=${SEED:-42}
+OUTPUT_DIR=${OUTPUT_DIR:-./outputs/rap_ldp_${TASK_NAME}_eps${EPSILON}_s${SEED}}
 
-export CUDA_VISIBLE_DEVICES=0,1,2
-
-# Run training
 python train_rap_ldp.py \
-    --model_name bert-base-uncased \
-    --task_name sst2 \
+    --model_name "${MODEL_NAME}" \
+    --task_name "${TASK_NAME}" \
     --num_epochs 3 \
-    --train_batch_size 64 \
-    --eval_batch_size 64 \
+    --train_batch_size 32 \
+    --eval_batch_size 128 \
     --learning_rate 2e-5 \
     --max_seq_length 128 \
     --num_blocks 12 \
-    --rl_interval 100 \
+    --rl_interval 10 \
     --sac_start_steps 200 \
+    --blend_steps 500 \
+    --sac_min_buffer 32 \
     --sac_buffer_size 10000 \
-    --sac_batch_size 64 \
-    --sac_updates_per_interval 6 \
-    --actor_lr 2e-5 \
-    --critic_lr 1e-4 \
+    --sac_batch_size 32 \
+    --sac_updates_per_interval 2 \
+    --sac_hidden 256 \
+    --actor_lr 3e-4 \
+    --critic_lr 3e-4 \
     --alpha 0.2 \
     --gamma 0.99 \
     --tau 0.005 \
-    --epsilon 8.0 \
+    --reward_mode utility \
+    --utility_scale 0.02 \
+    --epsilon "${EPSILON}" \
     --delta 1e-5 \
-    --default_norm_c 1.0 \
-    --eval_batches_for_state 20 \
-    --output_dir ./rap_ldp_output_bert_sst2_best \
-    --seed 42 \
-    --use_data_parallel \
-    --use_wandb \
-    --wandb_project RAP-LDP \
-    --wandb_run_name bert_sst2_best_reproduce \
-    --reward_mode soft_tanh
+    --norm_c 1.0 \
+    --seed "${SEED}" \
+    --save_model \
+    --output_dir "${OUTPUT_DIR}"
